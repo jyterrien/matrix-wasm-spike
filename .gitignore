@@ -11,3 +11,4 @@ quarkus-olm/experiments-results/
 .DS_Store
 # fichiers de travail
 tree.txt
+*.log
