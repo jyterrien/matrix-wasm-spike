@@ -1,0 +1,13 @@
+# sorties de build (dont le dépôt matrix-rust-sdk cloné et le cache cargo de chaque module Wasm)
+**/target/
+# modules Wasm générés (copiés par build.sh / copy-wasm.sh)
+**/src/main/resources/wasm/*.wasm
+# résultats bruts d'expériences (garder les synthèses dans docs/mesures/)
+quarkus-olm/experiments-results/
+# éditeurs et système
+.idea/
+.vscode/
+*.iml
+.DS_Store
+# fichiers de travail
+tree.txt

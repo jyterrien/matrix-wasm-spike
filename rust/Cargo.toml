@@ -1,0 +1,22 @@
+[package]
+name = "crypto-wasm-spike"
+version = "0.1.0"
+edition = "2021"
+description = "Spike: Matrix crypto (vodozemac) compiled to wasm32-wasip1 for a JVM host (Chicory)"
+publish = false
+
+[lib]
+# cdylib -> the .wasm module ; rlib -> lets `cargo test` run natively
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+vodozemac = "0.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"       # taille d'abord : le module est ensuite compilé en bytecode Java
+lto = true
+codegen-units = 1
+panic = "abort"       # un panic = trap Wasm (pas d'unwinding)
+strip = true

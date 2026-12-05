@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <groupId>fr.gouv.tchap</groupId>
+    <artifactId>matrix-crypto-parent</artifactId>
+    <version>0.1.0-SNAPSHOT</version>
+    <packaging>pom</packaging>
+    <name>Chiffrement de bout en bout : modules d'implémentation Wasm</name>
+
+    <modules>
+        <module>matrix-crypto-wasm-host</module>
+        <module>matrix-crypto-wasm-jvm</module>
+    </modules>
+
+    <properties>
+        <maven.compiler.release>17</maven.compiler.release>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+
+        <!-- groupId et version de matrix-client-api et matrix-transport-api (qui doivent contenir les ajouts de api-additions/) -->
+        <tchap.groupId>fr.gouv.tchap</tchap.groupId>
+        <tchap.matrix.version>0.1.0-SNAPSHOT</tchap.matrix.version>
+        <chicory.version>1.7.5</chicory.version>
+        <jackson.version>2.19.2</jackson.version>
+        <junit.version>5.13.4</junit.version>
+
+        <!-- matrix-rust-sdk : tag cloné et compilé en Wasm -->
+        <matrix-rust.tag>matrix-sdk-crypto-0.19.0</matrix-rust.tag>
+        <rust.repo.url>https://github.com/matrix-org/matrix-rust-sdk.git</rust.repo.url>
+    </properties>
+
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>${tchap.groupId}</groupId>
+                <artifactId>matrix-client-api</artifactId>
+                <version>${tchap.matrix.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>${tchap.groupId}</groupId>
+                <artifactId>matrix-transport-api</artifactId>
+                <version>${tchap.matrix.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.dylibso.chicory</groupId>
+                <artifactId>runtime</artifactId>
+                <version>${chicory.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.dylibso.chicory</groupId>
+                <artifactId>wasi</artifactId>
+                <version>${chicory.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.fasterxml.jackson.core</groupId>
+                <artifactId>jackson-databind</artifactId>
+                <version>${jackson.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.junit.jupiter</groupId>
+                <artifactId>junit-jupiter</artifactId>
+                <version>${junit.version}</version>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
+
+    <build>
+        <pluginManagement>
+            <plugins>
+                <plugin>
+                    <artifactId>maven-compiler-plugin</artifactId>
+                    <version>3.15.0</version>
+                    <configuration>
+                        <parameters>true</parameters>
+                    </configuration>
+                </plugin>
+                <plugin>
+                    <artifactId>maven-surefire-plugin</artifactId>
+                    <version>3.5.6</version>
+                </plugin>
+                <plugin>
+                    <artifactId>maven-jar-plugin</artifactId>
+                    <version>3.4.1</version>
+                </plugin>
+            </plugins>
+        </pluginManagement>
+    </build>
+</project>

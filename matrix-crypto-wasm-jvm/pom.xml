@@ -1,0 +1,232 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>fr.gouv.tchap</groupId>
+        <artifactId>matrix-crypto-parent</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+        <relativePath>../pom.xml</relativePath>
+    </parent>
+
+    <artifactId>matrix-crypto-wasm-jvm</artifactId>
+    <name>Chiffrement Wasm : variante JVM</name>
+    <description>
+        Implémentation de CryptoService par un module Wasm (matrix-sdk-crypto) précompilé en classes Java au build,
+        optimisé pour la JVM (opt-level=s, wasm-opt -Oz). À ajouter au classpath : trouvée par ServiceLoader.
+    </description>
+
+    <properties>
+        <host.dir>${project.basedir}/../matrix-crypto-wasm-host</host.dir>
+        <crate.src.dir>${host.dir}/src/main/rust/tchap-crypto-wasm</crate.src.dir>
+        <patch.file>${host.dir}/src/main/rust/patches/matrix-sdk-common-wasi.patch</patch.file>
+        <rust.repo.dir>${project.build.directory}/matrix-rust-sdk</rust.repo.dir>
+        <wasm.target>wasm32-wasip1</wasm.target>
+        <wasm.file>${rust.repo.dir}/target/${wasm.target}/release/tchap_crypto_wasm.wasm</wasm.file>
+
+        <!-- Réglages retenus pour la JVM (mesures du projet) : taille d'abord, et wasm-opt -Oz -->
+        <wasm.opt.level>s</wasm.opt.level>
+        <wasm.opt.flags>-Oz</wasm.opt.flags>
+        <!-- Fonctionnalités passées à wasm-opt. Ne pas utiliser l'option « all features » : un binaryen récent écrit alors un
+             encodage expérimental des imports (module invalide). Le profil release supprime la section target_features. -->
+        <wasm.opt.features>--enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int --enable-multivalue --enable-reference-types</wasm.opt.features>
+        <!-- true pour une release : échec si wasm-opt est absent, afin que le jar ne dépende pas de la machine de build -->
+        <wasm.opt.required>false</wasm.opt.required>
+        <!-- LTO : module plus petit mais build plus long et plus gourmand en mémoire ; -Dwasm.lto=false pour l'éviter -->
+        <wasm.lto>true</wasm.lto>
+        <!-- -Dskip.rust=true : ne pas relancer cargo (réutilise target/ existant) -->
+        <skip.rust>false</skip.rust>
+    </properties>
+
+    <dependencies>
+        <dependency>
+            <groupId>${project.groupId}</groupId>
+            <artifactId>matrix-crypto-wasm-host</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+
+        <dependency>
+            <groupId>${project.groupId}</groupId>
+            <artifactId>matrix-crypto-wasm-host</artifactId>
+            <version>${project.version}</version>
+            <type>test-jar</type>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <!-- 1. Rust -> Wasm. Phase generate-sources : le Wasm doit exister avant la précompilation, déclarée après. -->
+            <plugin>
+                <groupId>org.codehaus.mojo</groupId>
+                <artifactId>exec-maven-plugin</artifactId>
+                <version>3.5.0</version>
+                <executions>
+                    <execution>
+                        <id>clone-matrix-rust-sdk</id>
+                        <phase>generate-sources</phase>
+                        <goals><goal>exec</goal></goals>
+                        <configuration>
+                            <skip>${skip.rust}</skip>
+                            <executable>bash</executable>
+                            <arguments>
+                                <argument>-c</argument>
+                                <argument>
+                                    if [ ! -d "${rust.repo.dir}/.git" ]; then
+                                        echo "Clonage de matrix-rust-sdk (${matrix-rust.tag})...";
+                                        git clone --depth 1 --branch ${matrix-rust.tag} ${rust.repo.url} "${rust.repo.dir}";
+                                    else
+                                        echo "matrix-rust-sdk déjà présent, skip clone.";
+                                    fi
+                                </argument>
+                            </arguments>
+                        </configuration>
+                    </execution>
+
+                    <!-- matrix-sdk-common suppose JavaScript pour lancer des tâches et mesurer des délais : remplacements sous WASI -->
+                    <execution>
+                        <id>patch-matrix-sdk-common</id>
+                        <phase>generate-sources</phase>
+                        <goals><goal>exec</goal></goals>
+                        <configuration>
+                            <skip>${skip.rust}</skip>
+                            <executable>bash</executable>
+                            <workingDirectory>${rust.repo.dir}</workingDirectory>
+                            <arguments>
+                                <argument>-c</argument>
+                                <argument>
+                                    set -e;
+                                    if git apply --reverse --check "${patch.file}" >/dev/null 2>&amp;1; then
+                                        echo "patch matrix-sdk-common déjà appliqué";
+                                    else
+                                        git apply --check "${patch.file}";
+                                        git apply "${patch.file}";
+                                        echo "patch matrix-sdk-common appliqué";
+                                    fi
+                                </argument>
+                            </arguments>
+                        </configuration>
+                    </execution>
+
+                    <execution>
+                        <id>install-crate</id>
+                        <phase>generate-sources</phase>
+                        <goals><goal>exec</goal></goals>
+                        <configuration>
+                            <skip>${skip.rust}</skip>
+                            <executable>bash</executable>
+                            <arguments>
+                                <argument>-c</argument>
+                                <argument>
+                                    rm -rf "${rust.repo.dir}/crates/tchap-crypto-wasm" &amp;&amp;
+                                    cp -r "${crate.src.dir}" "${rust.repo.dir}/crates/tchap-crypto-wasm"
+                                </argument>
+                            </arguments>
+                        </configuration>
+                    </execution>
+
+                    <execution>
+                        <id>cargo-build-wasm</id>
+                        <phase>generate-sources</phase>
+                        <goals><goal>exec</goal></goals>
+                        <configuration>
+                            <skip>${skip.rust}</skip>
+                            <executable>bash</executable>
+                            <workingDirectory>${rust.repo.dir}</workingDirectory>
+                            <environmentVariables>
+                                <CARGO_PROFILE_RELEASE_OPT_LEVEL>${wasm.opt.level}</CARGO_PROFILE_RELEASE_OPT_LEVEL>
+                                <CARGO_PROFILE_RELEASE_PANIC>abort</CARGO_PROFILE_RELEASE_PANIC>
+                                <CARGO_PROFILE_RELEASE_STRIP>true</CARGO_PROFILE_RELEASE_STRIP>
+                                <CARGO_PROFILE_RELEASE_CODEGEN_UNITS>1</CARGO_PROFILE_RELEASE_CODEGEN_UNITS>
+                                <CARGO_PROFILE_RELEASE_LTO>${wasm.lto}</CARGO_PROFILE_RELEASE_LTO>
+                            </environmentVariables>
+                            <arguments>
+                                <argument>-c</argument>
+                                <argument>
+                                    set -e;
+                                    rustup target add ${wasm.target};
+                                    cargo build -p tchap-crypto-wasm --release --target ${wasm.target};
+                                    if [ "${wasm.opt.flags}" != "none" ]; then
+                                        if command -v wasm-opt >/dev/null; then
+                                            echo "wasm-opt ${wasm.opt.flags}";
+                                            if wasm-opt ${wasm.opt.flags} ${wasm.opt.features} "${wasm.file}" -o "${wasm.file}.opt"; then
+                                                mv "${wasm.file}.opt" "${wasm.file}";
+                                            elif [ "${wasm.opt.required}" = "true" ]; then
+                                                echo "ERREUR : wasm-opt a échoué et wasm.opt.required=true";
+                                                exit 1;
+                                            else
+                                                echo "ATTENTION : wasm-opt a échoué, module non optimisé conservé";
+                                            fi;
+                                        elif [ "${wasm.opt.required}" = "true" ]; then
+                                            echo "ERREUR : wasm-opt est absent et wasm.opt.required=true (build de release reproductible)";
+                                            exit 1;
+                                        else
+                                            echo "wasm-opt absent : module non optimisé";
+                                        fi;
+                                    fi;
+                                    ls -l "${wasm.file}"
+                                </argument>
+                            </arguments>
+                        </configuration>
+                    </execution>
+
+                    <!-- Garde-fou : le module ne doit importer QUE du WASI (sinon il dépend d'un hôte JavaScript) -->
+                    <execution>
+                        <id>check-wasm-imports</id>
+                        <phase>generate-sources</phase>
+                        <goals><goal>exec</goal></goals>
+                        <configuration>
+                            <skip>${skip.rust}</skip>
+                            <executable>bash</executable>
+                            <arguments>
+                                <argument>-c</argument>
+                                <argument>
+                                    if command -v wasm-objdump >/dev/null; then
+                                        bad=$(wasm-objdump -x -j Import "${wasm.file}" | grep -E "&lt;-" | grep -v "wasi_snapshot_preview1" || true);
+                                        if [ -n "$bad" ]; then echo "IMPORTS NON-WASI (dépendance JavaScript) :"; echo "$bad"; exit 1; fi;
+                                        echo "OK : imports WASI uniquement";
+                                    else
+                                        echo "wasm-objdump (wabt) absent : contrôle des imports sauté (l'instanciation Chicory les vérifiera)";
+                                    fi
+                                </argument>
+                            </arguments>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+
+            <!-- 2. Wasm -> classes Java, au build : pas de compilation à l'exécution, et asm n'est pas une dépendance d'exécution -->
+            <plugin>
+                <groupId>com.dylibso.chicory</groupId>
+                <artifactId>chicory-compiler-maven-plugin</artifactId>
+                <version>${chicory.version}</version>
+                <executions>
+                    <execution>
+                        <id>compile-wasm</id>
+                        <phase>generate-sources</phase>
+                        <goals>
+                            <goal>compile</goal>
+                        </goals>
+                        <configuration>
+                            <name>fr.gouv.tchap.matrix.crypto.wasm.jvm.CryptoWasmModule</name>
+                            <wasmFile>${wasm.file}</wasmFile>
+                            <!-- WARN : signale les fonctions trop grosses pour le bytecode (elles resteraient interprétées, donc lentes).
+                                 FAIL les interdirait. -->
+                            <interpreterFallback>WARN</interpreterFallback>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+
+            <plugin>
+                <artifactId>maven-compiler-plugin</artifactId>
+            </plugin>
+        </plugins>
+    </build>
+</project>

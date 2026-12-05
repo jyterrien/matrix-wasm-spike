@@ -1,0 +1,124 @@
+diff --git a/crates/matrix-sdk-common/src/executor.rs b/crates/matrix-sdk-common/src/executor.rs
+index 3e25e73..eaff8b0 100644
+--- a/crates/matrix-sdk-common/src/executor.rs
++++ b/crates/matrix-sdk-common/src/executor.rs
+@@ -41,6 +41,17 @@ mod sys {
+         task::{Context, Poll},
+     };
+ 
++    /// Sous WASI il n'y a ni JavaScript ni exécuteur : la tâche « lancée » avance quand son `JoinHandle` est attendu.
++    #[cfg(target_os = "wasi")]
++    struct Driver(Pin<Box<dyn Future<Output = ()>>>);
++
++    #[cfg(target_os = "wasi")]
++    impl std::fmt::Debug for Driver {
++        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++            f.write_str("Driver")
++        }
++    }
++
+     pub use futures_util::future::AbortHandle;
+     use futures_util::{
+         FutureExt,
+@@ -81,6 +92,8 @@ mod sys {
+     pub struct JoinHandle<T> {
+         remote_handle: Option<RemoteHandle<T>>,
+         abort_handle: AbortHandle,
++        #[cfg(target_os = "wasi")]
++        driver: Option<Driver>,
+     }
+ 
+     impl<T> JoinHandle<T> {
+@@ -114,6 +127,12 @@ mod sys {
+         type Output = Result<T, JoinError>;
+ 
+         fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
++            #[cfg(target_os = "wasi")]
++            if let Some(driver) = self.driver.as_mut() {
++                if driver.0.as_mut().poll(cx).is_ready() {
++                    self.driver = None;
++                }
++            }
+             if self.abort_handle.is_aborted() {
+                 // The future has been aborted. It is not possible to poll it again.
+                 Poll::Ready(Err(JoinError::Cancelled))
+@@ -135,13 +154,21 @@ mod sys {
+         let (abort_handle, abort_registration) = AbortHandle::new_pair();
+         let future = Abortable::new(future, abort_registration);
+ 
+-        wasm_bindgen_futures::spawn_local(async {
++        let task = async {
+             // Poll the future, and ignore the result (either it's `Ok(())`, or it's
+             // `Err(Aborted)`).
+             let _ = future.await;
+-        });
++        };
+ 
+-        JoinHandle { remote_handle: Some(remote_handle), abort_handle }
++        #[cfg(target_os = "wasi")]
++        {
++            JoinHandle { remote_handle: Some(remote_handle), abort_handle, driver: Some(Driver(Box::pin(task))) }
++        }
++        #[cfg(not(target_os = "wasi"))]
++        {
++            wasm_bindgen_futures::spawn_local(task);
++            JoinHandle { remote_handle: Some(remote_handle), abort_handle }
++        }
+     }
+ }
+ 
+diff --git a/crates/matrix-sdk-common/src/sleep.rs b/crates/matrix-sdk-common/src/sleep.rs
+index 0fa441a..de38c61 100644
+--- a/crates/matrix-sdk-common/src/sleep.rs
++++ b/crates/matrix-sdk-common/src/sleep.rs
+@@ -22,7 +22,11 @@ pub async fn sleep(duration: Duration) {
+     #[cfg(not(target_family = "wasm"))]
+     tokio::time::sleep(duration).await;
+ 
+-    #[cfg(target_family = "wasm")]
++    // Sous WASI : pas de minuteur ; sans effet (aucun appelant du module crypto n'attend une condition en boucle).
++    #[cfg(all(target_family = "wasm", target_os = "wasi"))]
++    let _ = duration;
++
++    #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
+     gloo_timers::future::TimeoutFuture::new(u32::try_from(duration.as_millis()).unwrap_or_else(
+         |_| {
+             tracing::error!("Sleep duration too long, sleeping for u32::MAX ms");
+diff --git a/crates/matrix-sdk-common/src/timeout.rs b/crates/matrix-sdk-common/src/timeout.rs
+index bfcfe59..0ddd665 100644
+--- a/crates/matrix-sdk-common/src/timeout.rs
++++ b/crates/matrix-sdk-common/src/timeout.rs
+@@ -15,9 +15,9 @@
+ use std::{error::Error, fmt, time::Duration};
+ 
+ use futures_core::Future;
+-#[cfg(target_family = "wasm")]
++#[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
+ use futures_util::future::{Either, select};
+-#[cfg(target_family = "wasm")]
++#[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
+ use gloo_timers::future::TimeoutFuture;
+ #[cfg(not(target_family = "wasm"))]
+ use tokio::time::timeout as tokio_timeout;
+@@ -46,7 +46,20 @@ where
+     #[cfg(not(target_family = "wasm"))]
+     return tokio_timeout(duration, future).await.map_err(|_| ElapsedError());
+ 
+-    #[cfg(target_family = "wasm")]
++    // Sous WASI : pas de minuteur, et l'hôte appelle de façon synchrone, donc rien d'autre ne peut progresser pendant
++    // l'attente. Un seul sondage : prêt tout de suite, ou délai considéré comme écoulé.
++    #[cfg(all(target_family = "wasm", target_os = "wasi"))]
++    {
++        let _ = duration;
++        let mut future = std::pin::pin!(future);
++        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
++        match future.as_mut().poll(&mut cx) {
++            std::task::Poll::Ready(res) => Ok(res),
++            std::task::Poll::Pending => Err(ElapsedError()),
++        }
++    }
++
++    #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
+     {
+         let timeout_future =
+             TimeoutFuture::new(u32::try_from(duration.as_millis()).expect("Overlong duration"));
