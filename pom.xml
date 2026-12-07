@@ -34,7 +34,7 @@
         <dependencies>
             <dependency>
                 <groupId>${tchap.groupId}</groupId>
-                <artifactId>matrix-client-api</artifactId>
+                <artifactId>matrix-crypto-api</artifactId>
                 <version>${tchap.matrix.version}</version>
             </dependency>
             <dependency>

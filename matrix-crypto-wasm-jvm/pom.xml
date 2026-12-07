@@ -41,6 +41,11 @@
 
     <dependencies>
         <dependency>
+            <groupId>fr.gouv.tchap</groupId>
+            <artifactId>matrix-crypto-api</artifactId>
+        </dependency>
+
+        <dependency>
             <groupId>${project.groupId}</groupId>
             <artifactId>matrix-crypto-wasm-host</artifactId>
             <version>${project.version}</version>
