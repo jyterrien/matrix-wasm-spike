@@ -19,11 +19,12 @@
 
     <dependencies>
         <dependency>
-            <groupId>${tchap.groupId}</groupId>
-            <artifactId>matrix-client-api</artifactId>
+            <groupId>fr.gouv.tchap</groupId>
+            <artifactId>matrix-crypto-api</artifactId>
+            <version>0.1.0-SNAPSHOT</version>
         </dependency>
         <dependency>
-            <groupId>${tchap.groupId}</groupId>
+            <groupId>fr.gouv.tchap</groupId>
             <artifactId>matrix-transport-api</artifactId>
         </dependency>
         <dependency>

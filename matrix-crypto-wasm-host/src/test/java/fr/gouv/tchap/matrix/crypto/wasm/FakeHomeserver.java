@@ -4,7 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import fr.gouv.tchap.matrix.transport.MatrixRequestExecutor;
+import fr.gouv.tchap.matrix.client.MatrixRequestExecutor;
 import java.io.IOException;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
@@ -22,8 +22,10 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Homeserver Matrix minimal, en mémoire, juste ce qu'il faut au chiffrement : publication et interrogation de clés,
- * réclamation de clés à usage unique, messages to-device, liste des membres. Les requêtes passent par un
+ * Homeserver Matrix minimal, en mémoire, juste ce qu'il faut au chiffrement :
+ * publication et interrogation de clés,
+ * réclamation de clés à usage unique, messages to-device, liste des membres.
+ * Les requêtes passent par un
  * {@link MatrixRequestExecutor}, comme dans le vrai client.
  */
 public final class FakeHomeserver {
@@ -42,7 +44,9 @@ public final class FakeHomeserver {
 		members.put(roomId, new LinkedHashSet<>(List.of(users)));
 	}
 
-	/** Nombre de requêtes reçues dont « METHODE chemin » contient {@code fragment}. */
+	/**
+	 * Nombre de requêtes reçues dont « METHODE chemin » contient {@code fragment}.
+	 */
 	public synchronized long count(String fragment) {
 		return requests.stream().filter(r -> r.contains(fragment)).count();
 	}
@@ -58,14 +62,17 @@ public final class FakeHomeserver {
 	}
 
 	/**
-	 * Réponse {@code /sync} de cet appareil : compteur de clés, événements to-device en attente (qui sont consommés), et
-	 * un événement {@code m.room.member} dans chaque salon de {@code memberChangedRooms}.
+	 * Réponse {@code /sync} de cet appareil : compteur de clés, événements
+	 * to-device en attente (qui sont consommés), et
+	 * un événement {@code m.room.member} dans chaque salon de
+	 * {@code memberChangedRooms}.
 	 */
 	public synchronized String syncFor(String userId, String deviceId, String... memberChangedRooms) {
 		String key = userId + "|" + deviceId;
 		ObjectNode sync = JSON.createObjectNode();
 		sync.put("next_batch", "s" + (++syncCounter));
-		sync.putObject("device_one_time_keys_count").put("signed_curve25519", oneTimeKeys.getOrDefault(key, new ArrayDeque<>()).size());
+		sync.putObject("device_one_time_keys_count").put("signed_curve25519",
+				oneTimeKeys.getOrDefault(key, new ArrayDeque<>()).size());
 		ArrayNode events = sync.putObject("to_device").putArray("events");
 		for (JsonNode e : toDevice.getOrDefault(key, new ArrayList<>())) {
 			events.add(e);
@@ -99,7 +106,8 @@ public final class FakeHomeserver {
 				devices.computeIfAbsent(deviceKeys.get("user_id").asText(), u -> new HashMap<>())
 						.put(deviceKeys.get("device_id").asText(), deviceKeys);
 			}
-			Deque<Map.Entry<String, JsonNode>> queue = oneTimeKeys.computeIfAbsent(userId + "|" + deviceId, k -> new ArrayDeque<>());
+			Deque<Map.Entry<String, JsonNode>> queue = oneTimeKeys.computeIfAbsent(userId + "|" + deviceId,
+					k -> new ArrayDeque<>());
 			b.path("one_time_keys").fields().forEachRemaining(e -> queue.add(Map.entry(e.getKey(), e.getValue())));
 			ObjectNode out = JSON.createObjectNode();
 			out.putObject("one_time_key_counts").put("signed_curve25519", queue.size());
@@ -121,18 +129,20 @@ public final class FakeHomeserver {
 		if (path.endsWith("/keys/claim")) {
 			ObjectNode out = JSON.createObjectNode();
 			ObjectNode result = out.putObject("one_time_keys");
-			b.get("one_time_keys").fields().forEachRemaining(user -> user.getValue().fieldNames().forEachRemaining(device -> {
-				Deque<Map.Entry<String, JsonNode>> queue = oneTimeKeys.get(user.getKey() + "|" + device);
-				Map.Entry<String, JsonNode> claimed = queue == null ? null : queue.poll();
-				if (claimed != null) {
-					child(child(result, user.getKey()), device).set(claimed.getKey(), claimed.getValue());
-				}
-			}));
+			b.get("one_time_keys").fields()
+					.forEachRemaining(user -> user.getValue().fieldNames().forEachRemaining(device -> {
+						Deque<Map.Entry<String, JsonNode>> queue = oneTimeKeys.get(user.getKey() + "|" + device);
+						Map.Entry<String, JsonNode> claimed = queue == null ? null : queue.poll();
+						if (claimed != null) {
+							child(child(result, user.getKey()), device).set(claimed.getKey(), claimed.getValue());
+						}
+					}));
 			out.putObject("failures");
 			return out.toString();
 		}
 		if (path.contains("/sendToDevice/")) {
-			String type = URLDecoder.decode(path.substring(path.indexOf("/sendToDevice/") + 14).split("/")[0], StandardCharsets.UTF_8);
+			String type = URLDecoder.decode(path.substring(path.indexOf("/sendToDevice/") + 14).split("/")[0],
+					StandardCharsets.UTF_8);
 			b.get("messages").fields().forEachRemaining(user -> user.getValue().fields().forEachRemaining(device -> {
 				List<String> targets = "*".equals(device.getKey())
 						? new ArrayList<>(devices.getOrDefault(user.getKey(), Map.of()).keySet())

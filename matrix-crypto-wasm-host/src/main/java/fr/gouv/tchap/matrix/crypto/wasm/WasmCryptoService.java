@@ -5,10 +5,10 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import fr.gouv.tchap.matrix.crypto.CryptoContext;
+import fr.gouv.tchap.matrix.crypto.CryptoException;
 import fr.gouv.tchap.matrix.crypto.CryptoService;
 import fr.gouv.tchap.matrix.crypto.DecryptionResult;
 import fr.gouv.tchap.matrix.event.MatrixEvent;
-import fr.gouv.tchap.matrix.exception.CryptoException;
 import java.io.IOException;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
@@ -30,18 +30,28 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
 /**
- * Implémentation de {@link CryptoService} au-dessus du module Wasm ({@code matrix-sdk-crypto}). Commune aux variantes
- * (JVM, native) : elles ne diffèrent que par la façon dont le module est construit et chargé.
+ * Implémentation de {@link CryptoService} au-dessus du module Wasm
+ * ({@code matrix-sdk-crypto}). Commune aux variantes
+ * (JVM, native) : elles ne diffèrent que par la façon dont le module est
+ * construit et chargé.
  *
- * <h2>Threads</h2> Le module Wasm n'est pas thread-safe : tous ses appels passent par UN thread dédié. Les opérations qui
- * font des échanges réseau ({@link #start}, {@link #onSync}, {@link #encrypt}) sont de plus exécutées l'une après l'autre
- * (sinon deux « pompes » enverraient deux fois la même requête). {@link #decrypt} ne fait aucun échange réseau : il
- * s'intercale entre elles. Les résultats sont rendus sur l'exécuteur de rappel, jamais sur le thread crypto.
+ * <h2>Threads</h2> Le module Wasm n'est pas thread-safe : tous ses appels
+ * passent par UN thread dédié. Les opérations qui
+ * font des échanges réseau ({@link #start}, {@link #onSync}, {@link #encrypt})
+ * sont de plus exécutées l'une après l'autre
+ * (sinon deux « pompes » enverraient deux fois la même requête).
+ * {@link #decrypt} ne fait aucun échange réseau : il
+ * s'intercale entre elles. Les résultats sont rendus sur l'exécuteur de rappel,
+ * jamais sur le thread crypto.
  *
- * <h2>Invariants du module</h2> {@code matrix-sdk-crypto} suppose un environnement JavaScript ; ici les minuteurs et le
- * lancement de tâches sont remplacés (voir le patch de {@code matrix-sdk-common}). Conséquence : on ne demande des
- * sessions ou le partage d'une clé qu'une fois toutes les requêtes {@code /keys/query} en attente exécutées, ce que fait
- * {@link #prepareRoom}. Une trappe Wasm rend le service inutilisable ({@code broken}) : il faut le recréer.
+ * <h2>Invariants du module</h2> {@code matrix-sdk-crypto} suppose un
+ * environnement JavaScript ; ici les minuteurs et le
+ * lancement de tâches sont remplacés (voir le patch de
+ * {@code matrix-sdk-common}). Conséquence : on ne demande des
+ * sessions ou le partage d'une clé qu'une fois toutes les requêtes
+ * {@code /keys/query} en attente exécutées, ce que fait
+ * {@link #prepareRoom}. Une trappe Wasm rend le service inutilisable
+ * ({@code broken}) : il faut le recréer.
  */
 public class WasmCryptoService implements CryptoService {
 
@@ -76,9 +86,10 @@ public class WasmCryptoService implements CryptoService {
 
 	/**
 	 * @param name
-	 *            nom de l'implémentation
+	 *                       nom de l'implémentation
 	 * @param invokerFactory
-	 *            crée l'appel du module Wasm ; appelée une fois, sur le thread crypto, dans {@link #start}
+	 *                       crée l'appel du module Wasm ; appelée une fois, sur le
+	 *                       thread crypto, dans {@link #start}
 	 */
 	public WasmCryptoService(String name, Supplier<WasmInvoker> invokerFactory) {
 		this(name, invokerFactory, ForkJoinPool.commonPool());
@@ -86,7 +97,8 @@ public class WasmCryptoService implements CryptoService {
 
 	/**
 	 * @param callbacks
-	 *            exécuteur sur lequel les résultats sont rendus (ex. le contexte Vert.x de l'application)
+	 *                  exécuteur sur lequel les résultats sont rendus (ex. le
+	 *                  contexte Vert.x de l'application)
 	 */
 	public WasmCryptoService(String name, Supplier<WasmInvoker> invokerFactory, Executor callbacks) {
 		this.name = Objects.requireNonNull(name);
@@ -106,11 +118,13 @@ public class WasmCryptoService implements CryptoService {
 		Objects.requireNonNull(ctx, "context is required");
 		return enqueue(() -> {
 			if (started || context != null) {
-				return CompletableFuture.failedFuture(new IllegalStateException("Le service de chiffrement est déjà démarré"));
+				return CompletableFuture
+						.failedFuture(new IllegalStateException("Le service de chiffrement est déjà démarré"));
 			}
 			this.context = ctx;
 			return CompletableFuture.runAsync(() -> this.invoker = invokerFactory.get(), cryptoThread)
-					.thenCompose(v -> call("machine_new", obj().put("user_id", ctx.userId()).put("device_id", ctx.deviceId())))
+					.thenCompose(v -> call("machine_new",
+							obj().put("user_id", ctx.userId()).put("device_id", ctx.deviceId())))
 					.thenCompose(v -> pump()).thenRun(() -> started = true);
 		});
 	}
@@ -121,12 +135,13 @@ public class WasmCryptoService implements CryptoService {
 		return enqueue(() -> {
 			requireStarted();
 			String request = "{\"sync\":" + syncResponseJson + "}";
-			return CompletableFuture.supplyAsync(() -> callNow("receive_sync", request), cryptoThread).thenCompose(data -> {
-				for (JsonNode room : data.path("member_changed_rooms")) {
-					rooms.computeIfPresent(room.asText(), (k, v) -> v.markStale());
-				}
-				return pump();
-			});
+			return CompletableFuture.supplyAsync(() -> callNow("receive_sync", request), cryptoThread)
+					.thenCompose(data -> {
+						for (JsonNode room : data.path("member_changed_rooms")) {
+							rooms.computeIfPresent(room.asText(), (k, v) -> v.markStale());
+						}
+						return pump();
+					});
 		});
 	}
 
@@ -141,7 +156,8 @@ public class WasmCryptoService implements CryptoService {
 			try {
 				content = JSON.readTree(contentJson);
 			} catch (IOException e) {
-				return CompletableFuture.failedFuture(new IllegalArgumentException("contentJson n'est pas du JSON valide", e));
+				return CompletableFuture
+						.failedFuture(new IllegalArgumentException("contentJson n'est pas du JSON valide", e));
 			}
 			return ensureMembers(roomId).thenCompose(members -> prepareRoom(roomId, members))
 					.thenCompose(v -> call("encrypt",
@@ -153,7 +169,8 @@ public class WasmCryptoService implements CryptoService {
 	@Override
 	public CompletionStage<DecryptionResult> decrypt(MatrixEvent event) {
 		Objects.requireNonNull(event, "event is required");
-		CompletableFuture<DecryptionResult> result = CompletableFuture.supplyAsync(() -> decryptNow(event), cryptoThread);
+		CompletableFuture<DecryptionResult> result = CompletableFuture.supplyAsync(() -> decryptNow(event),
+				cryptoThread);
 		return onCallbackExecutor(result);
 	}
 
@@ -174,14 +191,18 @@ public class WasmCryptoService implements CryptoService {
 
 	// ------------------------------------------------------------------ opérations
 
-	/** Exécute toutes les requêtes que la machine veut émettre, jusqu'à ce qu'il n'y en ait plus. */
+	/**
+	 * Exécute toutes les requêtes que la machine veut émettre, jusqu'à ce qu'il n'y
+	 * en ait plus.
+	 */
 	private CompletionStage<Void> pump() {
 		return pumpRound(0);
 	}
 
 	private CompletionStage<Void> pumpRound(int round) {
 		if (round >= MAX_PUMP_ROUNDS) {
-			return CompletableFuture.failedFuture(new CryptoException("pump_overflow", "Trop de tours d'émission de requêtes"));
+			return CompletableFuture
+					.failedFuture(new CryptoException("pump_overflow", "Trop de tours d'émission de requêtes"));
 		}
 		return call("outgoing_requests", obj()).thenCompose(data -> {
 			JsonNode requests = data.path("requests");
@@ -192,7 +213,10 @@ public class WasmCryptoService implements CryptoService {
 		});
 	}
 
-	/** Exécute les requêtes l'une après l'autre ; la première qui échoue arrête tout. */
+	/**
+	 * Exécute les requêtes l'une après l'autre ; la première qui échoue arrête
+	 * tout.
+	 */
 	private CompletionStage<Void> runAll(Iterable<JsonNode> requests) {
 		CompletionStage<Void> chain = CompletableFuture.completedFuture(null);
 		for (JsonNode request : requests) {
@@ -210,13 +234,16 @@ public class WasmCryptoService implements CryptoService {
 		String kind = request.get("kind").asText();
 		return context.requests().request(method, path, body)
 				.thenCompose(response -> call("mark_request_as_sent",
-						obj().put("request_id", requestId).put("kind", kind).put("response", response == null ? "{}" : response)))
+						obj().put("request_id", requestId).put("kind", kind).put("response",
+								response == null ? "{}" : response)))
 				.thenApply(v -> null);
 	}
 
 	/**
-	 * Membres du salon : mis en cache, rechargés quand un {@code /sync} signale un changement. Si quelqu'un est parti, la
-	 * clé de salon est abandonnée : la suivante ne sera partagée qu'avec les membres actuels.
+	 * Membres du salon : mis en cache, rechargés quand un {@code /sync} signale un
+	 * changement. Si quelqu'un est parti, la
+	 * clé de salon est abandonnée : la suivante ne sera partagée qu'avec les
+	 * membres actuels.
 	 */
 	private CompletionStage<Set<String>> ensureMembers(String roomId) {
 		RoomMembers known = rooms.get(roomId);
@@ -230,7 +257,8 @@ public class WasmCryptoService implements CryptoService {
 				Iterator<String> names = JSON.readTree(body).path("joined").fieldNames();
 				names.forEachRemaining(fresh::add);
 			} catch (IOException e) {
-				return CompletableFuture.failedFuture(new CryptoException("invalid_response", "Réponse joined_members illisible", e));
+				return CompletableFuture
+						.failedFuture(new CryptoException("invalid_response", "Réponse joined_members illisible", e));
 			}
 			boolean someoneLeft = known != null && !fresh.containsAll(known.members());
 			rooms.put(roomId, new RoomMembers(fresh, false));
@@ -242,8 +270,10 @@ public class WasmCryptoService implements CryptoService {
 	}
 
 	/**
-	 * Prépare l'envoi : suivi des appareils des membres, requêtes de clés, sessions Olm manquantes, partage de la clé de
-	 * salon. L'ordre compte (voir la documentation de la classe) : {@code /keys/query} d'abord.
+	 * Prépare l'envoi : suivi des appareils des membres, requêtes de clés, sessions
+	 * Olm manquantes, partage de la clé de
+	 * salon. L'ordre compte (voir la documentation de la classe) :
+	 * {@code /keys/query} d'abord.
 	 */
 	private CompletionStage<Void> prepareRoom(String roomId, Collection<String> members) {
 		ObjectNode users = obj().set("users", array(members));
@@ -254,7 +284,8 @@ public class WasmCryptoService implements CryptoService {
 
 	private CompletionStage<Void> claimMissing(Collection<String> members, int round) {
 		if (round >= MAX_CLAIM_ROUNDS) {
-			return CompletableFuture.failedFuture(new CryptoException("claim_overflow", "Trop de tours de réclamation de clés"));
+			return CompletableFuture
+					.failedFuture(new CryptoException("claim_overflow", "Trop de tours de réclamation de clés"));
 		}
 		return call("get_missing_sessions", obj().set("users", array(members))).thenCompose(data -> {
 			JsonNode request = data.path("request");
@@ -305,10 +336,14 @@ public class WasmCryptoService implements CryptoService {
 		return CompletableFuture.supplyAsync(() -> callNow(op, json), cryptoThread);
 	}
 
-	/** Appel du module, À FAIRE SUR LE THREAD CRYPTO. Rend le champ {@code data} ou lève une {@link CryptoException}. */
+	/**
+	 * Appel du module, À FAIRE SUR LE THREAD CRYPTO. Rend le champ {@code data} ou
+	 * lève une {@link CryptoException}.
+	 */
 	private JsonNode callNow(String op, String requestJson) {
 		if (fatal != null) {
-			throw new CryptoException("broken", "Le module de chiffrement a planté et ne peut plus être utilisé : " + fatal.getMessage(), fatal);
+			throw new CryptoException("broken",
+					"Le module de chiffrement a planté et ne peut plus être utilisé : " + fatal.getMessage(), fatal);
 		}
 		WasmInvoker inv = invoker;
 		if (inv == null) {
@@ -318,7 +353,8 @@ public class WasmCryptoService implements CryptoService {
 		try {
 			raw = inv.invoke(op, requestJson);
 		} catch (RuntimeException e) {
-			// Une trappe Wasm (panique) laisse l'état du module incohérent : on n'y touche plus.
+			// Une trappe Wasm (panique) laisse l'état du module incohérent : on n'y touche
+			// plus.
 			fatal = e;
 			throw new CryptoException("broken", "Trappe du module Wasm pendant « " + op + " » : " + e.getMessage(), e);
 		}
@@ -329,12 +365,16 @@ public class WasmCryptoService implements CryptoService {
 			throw new CryptoException("bad_response", "Réponse du module Wasm illisible", e);
 		}
 		if (!envelope.path("ok").asBoolean(false)) {
-			throw new CryptoException(envelope.path("code").asText("error"), envelope.path("error").asText("erreur du module Wasm"));
+			throw new CryptoException(envelope.path("code").asText("error"),
+					envelope.path("error").asText("erreur du module Wasm"));
 		}
 		return envelope.get("data");
 	}
 
-	/** Met l'opération à la suite des précédentes ; une erreur n'empêche pas les suivantes. */
+	/**
+	 * Met l'opération à la suite des précédentes ; une erreur n'empêche pas les
+	 * suivantes.
+	 */
 	private <T> CompletionStage<T> enqueue(Supplier<CompletionStage<T>> operation) {
 		CompletableFuture<T> next;
 		synchronized (queueLock) {

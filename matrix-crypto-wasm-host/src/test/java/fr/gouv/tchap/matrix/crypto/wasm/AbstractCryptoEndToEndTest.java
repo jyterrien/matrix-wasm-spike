@@ -9,7 +9,7 @@ import fr.gouv.tchap.matrix.crypto.CryptoContext;
 import fr.gouv.tchap.matrix.crypto.CryptoStateStore;
 import fr.gouv.tchap.matrix.crypto.DecryptionResult;
 import fr.gouv.tchap.matrix.event.MatrixEvent;
-import fr.gouv.tchap.matrix.exception.CryptoException;
+import fr.gouv.tchap.matrix.crypto.CryptoException;
 import java.io.IOException;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -27,8 +27,10 @@ import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 
 /**
- * Test de bout en bout du service de chiffrement avec un faux homeserver : chaque variante (JVM, native...) l'étend en
- * fournissant son module Wasm. Les messages sont réellement chiffrés et déchiffrés entre des appareils distincts.
+ * Test de bout en bout du service de chiffrement avec un faux homeserver :
+ * chaque variante (JVM, native...) l'étend en
+ * fournissant son module Wasm. Les messages sont réellement chiffrés et
+ * déchiffrés entre des appareils distincts.
  */
 public abstract class AbstractCryptoEndToEndTest {
 
@@ -54,7 +56,8 @@ public abstract class AbstractCryptoEndToEndTest {
 		WasmCryptoService alice = boot(ALICE, "ALICEDEV");
 		WasmCryptoService bob = boot(BOB, "BOBDEV");
 
-		String encrypted = await(alice.encrypt(ROOM, "m.room.message", "{\"msgtype\":\"m.text\",\"body\":\"Bonjour Bob 🔐\"}"));
+		String encrypted = await(
+				alice.encrypt(ROOM, "m.room.message", "{\"msgtype\":\"m.text\",\"body\":\"Bonjour Bob 🔐\"}"));
 		assertFalse(encrypted.contains("Bonjour"), "le texte clair ne doit pas apparaître dans le contenu chiffré");
 		assertTrue(encrypted.contains("m.megolm.v1.aes-sha2"));
 
@@ -85,7 +88,8 @@ public abstract class AbstractCryptoEndToEndTest {
 		WasmCryptoService bob = boot(BOB, "BOBDEV");
 		WasmCryptoService carol = boot(CAROL, "CAROLDEV");
 
-		String first = await(alice.encrypt(ROOM, "m.room.message", "{\"msgtype\":\"m.text\",\"body\":\"avant le départ\"}"));
+		String first = await(
+				alice.encrypt(ROOM, "m.room.message", "{\"msgtype\":\"m.text\",\"body\":\"avant le départ\"}"));
 		await(bob.onSync(server.syncFor(BOB, "BOBDEV")));
 		await(carol.onSync(server.syncFor(CAROL, "CAROLDEV")));
 		assertTrue(await(bob.decrypt(encryptedEvent("$a", ALICE, first))).isDecrypted());
@@ -94,7 +98,8 @@ public abstract class AbstractCryptoEndToEndTest {
 		// Bob quitte le salon ; le /sync d'Alice signale le changement de membres
 		server.setMembers(ROOM, ALICE, CAROL);
 		await(alice.onSync(server.syncFor(ALICE, "ALICEDEV", ROOM)));
-		String later = await(alice.encrypt(ROOM, "m.room.message", "{\"msgtype\":\"m.text\",\"body\":\"après le départ\"}"));
+		String later = await(
+				alice.encrypt(ROOM, "m.room.message", "{\"msgtype\":\"m.text\",\"body\":\"après le départ\"}"));
 		await(bob.onSync(server.syncFor(BOB, "BOBDEV")));
 		await(carol.onSync(server.syncFor(CAROL, "CAROLDEV")));
 
@@ -114,11 +119,13 @@ public abstract class AbstractCryptoEndToEndTest {
 		assertEquals("not_started", ((CryptoException) e.getCause()).code());
 	}
 
-
 	/**
-	 * Mesure (ne vérifie rien), désactivée par défaut : {@code -Dtchap.bench=true}. Détecte notamment si des fonctions
-	 * du module restées interprétées pèsent sur les chemins chauds. {@code -Dtchap.bench.members=10} règle la taille du salon.
-	 * Pour tester le drapeau de la JVM : {@code -DargLine="-XX:-DontCompileHugeMethods"}.
+	 * Mesure (ne vérifie rien), désactivée par défaut : {@code -Dtchap.bench=true}.
+	 * Détecte notamment si des fonctions
+	 * du module restées interprétées pèsent sur les chemins chauds.
+	 * {@code -Dtchap.bench.members=10} règle la taille du salon.
+	 * Pour tester le drapeau de la JVM :
+	 * {@code -DargLine="-XX:-DontCompileHugeMethods"}.
 	 */
 	@Test
 	public void timingReport() throws Exception {
@@ -171,10 +178,12 @@ public abstract class AbstractCryptoEndToEndTest {
 
 		System.out.printf("[bench] salon de %d membres, %d messages de 200 caractères%n", memberCount, messages);
 		System.out.printf("[bench] démarrage d'un service (start + 2 sync)  : %8.1f ms%n", startMs);
-		System.out.printf("[bench] premier envoi (sessions + partage de clé) : %8.1f ms  (%d appareils)%n", firstMs, memberCount - 1);
+		System.out.printf("[bench] premier envoi (sessions + partage de clé) : %8.1f ms  (%d appareils)%n", firstMs,
+				memberCount - 1);
 		System.out.printf("[bench] envoi suivant (moyenne)                   : %8.2f ms%n", encryptMs);
 		System.out.printf("[bench] réception de la clé de salon (onSync)     : %8.1f ms%n", receiveKeyMs);
-		System.out.printf("[bench] déchiffrement (moyenne)                   : %8.2f ms  (%d/%d déchiffrés)%n", decryptMs, decrypted, messages);
+		System.out.printf("[bench] déchiffrement (moyenne)                   : %8.2f ms  (%d/%d déchiffrés)%n",
+				decryptMs, decrypted, messages);
 		assertTrue(first.contains("m.megolm.v1.aes-sha2"));
 	}
 
@@ -187,8 +196,10 @@ public abstract class AbstractCryptoEndToEndTest {
 	private WasmCryptoService boot(String user, String device) throws Exception {
 		WasmCryptoService service = new WasmCryptoService("test", invokerFactory());
 		started.add(service);
-		await(service.start(new CryptoContext(user, device, server.executorFor(user, device), new MemoryStore(), null)));
-		await(service.onSync(server.syncFor(user, device))); // le serveur annonce 0 clé à usage unique : l'appareil en publie
+		await(service
+				.start(new CryptoContext(user, device, server.executorFor(user, device), new MemoryStore(), null)));
+		await(service.onSync(server.syncFor(user, device))); // le serveur annonce 0 clé à usage unique : l'appareil en
+																// publie
 		await(service.onSync(server.syncFor(user, device)));
 		return service;
 	}
