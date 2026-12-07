@@ -1,139 +1,158 @@
-# Spike Wasm → JVM : paliers 0 et 1, puis Quarkus (JVM et natif)
+# Chiffrement de bout en bout (E2EE) Matrix pour la lib Tchap : implémentations Wasm
 
-Objectif : valider la chaîne **Rust → `wasm32-wasip1` → Chicory** pour la crypto Matrix.
+Ce projet fournit le chiffrement Olm / Megolm à la lib Matrix de Tchap (`matrix-client-api`, `matrix-transport-api`, `matrix-client-core`, extension Quarkus).
+Il exécute **`matrix-sdk-crypto`** (Rust, la bibliothèque officielle Matrix) compilé en **WebAssembly** dans **Chicory** (runtime Wasm en Java pur) :
+un seul artefact Java, sans bibliothèque native à livrer par plateforme.
 
-- **Palier 0** : appel d'une fonction Wasm, échange JSON via la mémoire, aléa WASI (`random_get`).
-- **Palier 1** : vodozemac (Megolm) : création de sessions, chiffrement / déchiffrement.
+> **Si vous revenez après une pause** : lisez §1 (où on en est), puis `TODO.md`. Pour construire : §4 (outils) puis §5 (commandes).
 
-Les tests Java tournent en mode interpréteur **et** en mode AOT (Wasm compilé en bytecode JVM).
+## 1. Où on en est (6 décembre 2026)
 
-## Utilisation
+- **Fait et validé** : l'API (`api-additions/`, copiée dans vos modules API), l'hôte Java commun (`matrix-crypto-wasm-host`) et la variante JVM (`matrix-crypto-wasm-jvm`).
+  `./mvnw verify` passe (2 décembre) : 4 tests, dont un test de bout en bout **dans Chicory** (Alice chiffre, Bob déchiffre, un membre parti ne lit plus les messages suivants).
+- **Mesuré dans Chicory** (5 décembre, salon de 10 membres) : déchiffrement ≈ 7 ms, envoi courant ≈ 6 ms, premier envoi ≈ 16 ms par appareil nouveau, démarrage ≈ 160 ms.
+- **En cours** : branchement dans `matrix-client-core`, l'extension Quarkus et le bot `quarkus-tchap-bot` (autre dépôt). Pas encore validé sur un vrai homeserver.
+- **Pas encore fait** : store persistant (l'identité de l'appareil est perdue à chaque arrêt), variante `-native`, variante binding FFI, vérification des appareils / cross-signing,
+  sauvegarde de clés, médias chiffrés.
+- **Condition de validation actuelle** (store en mémoire) : `quarkus.tchap.auth.mode=password` avec `auth.store=memory`. Le mode `token` n'est pas valable avant le store persistant.
 
-```bash
-./build.sh                   # cargo test + build wasm32-wasip1 + contrôle hors JVM (Node)
-mvn -f java/pom.xml test     # paliers 0 et 1 dans Chicory (interpréteur puis AOT)
+## 2. Comment ça marche
+
 ```
-Autre chemin de module : `mvn -f java/pom.xml test -Dwasm.path=/chemin/module.wasm`.
+BUILD  (module -jvm : ./mvnw verify)
+  matrix-rust-sdk (tag matrix-sdk-crypto-0.19.0, cloné dans target/)
+     + patch  matrix-sdk-common-wasi.patch
+     + crate  tchap-crypto-wasm   (matrix-crypto-wasm-host/src/main/rust)
+        │  cargo build --target wasm32-wasip1        (opt-level s, LTO, panic=abort)
+        ▼
+     tchap_crypto_wasm.wasm                          (≈ 2,5 Mo après wasm-opt -Oz)
+        ├─ wasm-opt -Oz ───────────► module optimisé
+        ├─ wasm-objdump (si présent) ► contrôle : imports WASI uniquement
+        └─ chicory-compiler-maven-plugin ► classes Java (CryptoWasmModule) dans le jar
 
-## Contenu
-
-| Chemin | Rôle |
-|---|---|
-| `rust/src/lib.rs` | ABI C : `add`, `alloc`, `dealloc`, `invoke(op, json)` + opérations Megolm |
-| `java/src/main/java/spike/WasmCrypto.java` | Hôte Chicory : WASI, `_initialize`, marshalling JSON |
-| `java/src/test/java/spike/Palier{0,1}Test.java` | Tests (interpréteur / AOT) |
-| `tools/check-wasm.mjs` | Contrôle du `.wasm` sans JVM : imports, exports, ABI, roundtrip |
-
-## À regarder en priorité au premier build
-
-1. **Les imports du module** : seuls `wasi_snapshot_preview1.*` sont acceptables. Un import `__wbindgen_*` ou `wbg`
-   signale une dépendance à un hôte JavaScript (le script Node échoue dans ce cas).
-2. **La taille** du `.wasm` et le **temps de build AOT** (le test de volume affiche ms/aller-retour).
-3. Si Chicory refuse une instruction : noter laquelle, c'est une information pour le palier 2.
-
-## Suite (palier 2)
-
-Ajouter `matrix-sdk-crypto` (`OlmMachine`, store en mémoire) dans le même wrapper, puis un store persistant
-via host functions Java. En production : compilation AOT au build avec l'extension `quarkus-chicory`
-plutôt qu'à l'exécution.
-
-## Projet Quarkus (`quarkus/`) : le test « natif »
-
-Objectif : voir si le module Wasm est exploitable dans une appli Quarkus **en JVM et en exécutable natif**,
-avec l'extension `quarkus-chicory` (Wasm → bytecode Java généré **au build**, module embarqué dans l'exécutable).
-
-```bash
-./build.sh                                   # produit le .wasm et le copie dans quarkus/src/main/resources/wasm/
-mvn -f quarkus/pom.xml verify                # 1) JVM : tests @QuarkusTest
-mvn -f quarkus/pom.xml package               #    jar pour la mesure
-mvn -f quarkus/pom.xml package -Dnative      # 2) natif (GraalVM/Mandrel local)  ...
-mvn -f quarkus/pom.xml package -Dnative -Dquarkus.native.container-build=true   # ... ou build en conteneur
-mvn -f quarkus/pom.xml verify -Dnative       #    + CryptoResourceIT contre l'exécutable natif
-quarkus/measure.sh                           # démarrage, RSS, ms/aller-retour (JVM puis natif)
+EXÉCUTION
+  application ──► CryptoService  (WasmJvmCryptoService, trouvé par ServiceLoader)
+                    │  un thread dédié « tchap-crypto » ; opérations réseau mises en file
+                    ▼
+                  ChicoryInvoker ──── JSON ────► module Wasm (OlmMachine, store en mémoire)
+                    ▲
+        MatrixRequestExecutor (fourni par le core : jeton courant, renouvellement, rejeu)
 ```
 
-Versions volontairement figées sur celles de l'extension (Quarkus 3.30.6, Chicory 1.6.1, quarkus-chicory 0.0.1).
-Endpoints : `/crypto/info`, `/crypto/ping`, `/crypto/roundtrip?text=…`, `/crypto/bench?n=300&warmup=100&size=2000`.
+Le module Wasm n'expose que trois fonctions (`alloc`, `dealloc`, `invoke(opération, requête JSON) → réponse JSON`) ; la réponse est `{"ok":true,"data":…}` ou
+`{"ok":false,"error":"…","code":"…"}`. Opérations : `machine_new`, `identity_keys`, `receive_sync`, `outgoing_requests`, `mark_request_as_sent`, `update_tracked_users`,
+`get_missing_sessions`, `share_room_key`, `discard_room_key`, `encrypt`, `decrypt`. Les requêtes sortantes sont rendues prêtes à envoyer (`method`, `path`, `body`) ; le jeton n'entre jamais dans le module.
 
-À surveiller : (1) durée et mémoire du build (génération du bytecode : si besoin `MAVEN_OPTS=-Xmx4g`),
-(2) avertissements « interpreter fallback » (fonctions trop grosses, donc lentes), (3) échec du `native-image`
-(reflection / ressources), (4) écart de débit JVM vs natif dans `measure.sh`.
+## 3. Contenu du dépôt
 
-## Palier 2 (amorce) : `matrix-crypto-wasm/`
+| Dossier / fichier | Rôle | Statut |
+|---|---|---|
+| `pom.xml` | parent et agrégateur : versions, groupe `fr.gouv.tchap`, tag Rust `matrix-rust.tag` | actif |
+| `matrix-crypto-wasm-host/` | hôte Java commun (`WasmCryptoService`, `ChicoryInvoker`), test de bout en bout abstrait et faux homeserver, sources du crate Rust (`src/main/rust/tchap-crypto-wasm`), patch (`src/main/rust/patches`), `tools/e2e-node.mjs` | actif |
+| `matrix-crypto-wasm-jvm/` | variante JVM : Rust → Wasm, précompilation, `WasmJvmCryptoService`, tests | actif |
+| `api-additions/` | sources de l'API (`CryptoService`, `CryptoContext`, `CryptoStateStore`, `DecryptionResult`, `MatrixRequestExecutor`, `CryptoException`) | copiées dans vos modules API ; cette copie n'est plus la référence |
+| `notes/` | décisions et état (voir §9) | actif |
+| `TODO.md` | travail restant | actif |
+| `tools/check-prereqs.sh` | vérifie les outils (§4) | actif |
+| `tools/check-tree.sh`, `MANIFEST.txt` | comparent le dossier au dernier zip reçu | inutiles sous git |
+| `build.sh`, `rust/`, `java/`, `quarkus/`, `tools/check-wasm.mjs` | essai préliminaire n° 1 (vodozemac, Megolm) | archivable (tag `spikes-wasm`) |
+| `matrix-crypto-wasm/`, `quarkus-olm/` | essai préliminaire n° 2 (OlmMachine, mesures en natif) | archivable (tag `spikes-wasm`) |
 
-Projet Maven calqué sur `libmatrix_sdk_crypto_ffi` : clone de matrix-rust-sdk au tag `matrix-sdk-crypto-<version du pom>`,
-copie d'un petit crate wrapper dans le workspace, `cargo build --target wasm32-wasip1`, contrôle des imports,
-`.wasm` embarqué dans le JAR, tests Chicory. Voir `matrix-crypto-wasm/README.md` (notamment le point d'attention
-sur la feature `js` de `matrix-sdk-common`).
+## 4. Prérequis (outils)
 
-## `quarkus-olm/` : le module OlmMachine (1,2 Mo) en Quarkus JVM et natif
+Vérification automatique : **`tools/check-prereqs.sh`** (dit ce qui manque et comment corriger).
 
-Même principe que `quarkus/`, mais avec le `.wasm` de `matrix-crypto-wasm` (OlmMachine de matrix-sdk-crypto) :
+| Outil | Version | Obligatoire | Sert à |
+|---|---|---|---|
+| **JDK** | 17 ou plus (testé : 21 et 25) | oui | compiler et exécuter ; un simple JRE ne suffit pas (`javac` requis) |
+| **Maven** | via `./mvnw` (wrapper, à la racine du dépôt, non fourni par le zip) | oui | build |
+| **git** | récent | oui | clone de `matrix-rust-sdk` et `git apply` du patch |
+| **rustup + cargo + rustc** | rustc **≥ 1.96** (vérifié : `rust-version` du workspace au tag 0.19.0) | oui | compiler le crate en Wasm ; le build lance `rustup target add wasm32-wasip1` lui-même |
+| **binaryen** (`wasm-opt`) | testé : `version_132` | non en développement, **oui pour une release** | réduit le module (≈ 19 % mesuré sur l'essai n° 2) ; `-Dwasm.opt.required=true` fait échouer le build s'il manque |
+| **wabt** (`wasm-objdump`) | toute version récente | non | contrôle « imports WASI uniquement » pendant le build (sinon sauté, l'instanciation Chicory vérifie quand même) |
+| **Node.js** | ≥ 20 (testé : 22) | non | tests hors JVM : `NodeEndToEndTest`, `matrix-crypto-wasm-host/tools/e2e-node.mjs` |
+| **podman ou docker** | récent | non | seulement les builds natifs (essais `quarkus-olm`, future variante `-native`) : image Mandrel `quay.io/quarkus/ubi9-quarkus-mandrel-builder-image:jdk-21` |
 
+**Installer Rust** : `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`.
+
+**Installer binaryen sans droits root** (le paquet `apt` peut manquer ou être ancien) :
 ```bash
-./mvnw package -f matrix-crypto-wasm/pom.xml            # produit le .wasm
-quarkus-olm/copy-wasm.sh                                 # le copie dans quarkus-olm/src/main/resources/wasm/
-./mvnw verify  -f quarkus-olm/pom.xml                    # JVM : @QuarkusTest
-./mvnw package -f quarkus-olm/pom.xml                    # jar pour la mesure
-./mvnw package -f quarkus-olm/pom.xml -Dnative           # natif (ajouter -Dquarkus.native.container-build=true si besoin)
-./mvnw verify  -f quarkus-olm/pom.xml -Dnative           # + OlmResourceIT contre l'exécutable natif
-quarkus-olm/measure.sh                                   # démarrage, RSS, ms par OlmMachine créée
-```
-Endpoints : `/olm/info`, `/olm/machine?user=@alice:example.org&device=D1`, `/olm/bench?n=50&warmup=20`.
-À surveiller : durée/mémoire de génération du bytecode (`MAVEN_OPTS=-Xmx4g` au besoin), avertissements de repli sur
-l'interpréteur, taille de l'exécutable (comparer au `runner.jar` de `quarkus/`), temps de création d'une machine.
-
-## Suite : opérations Olm répétées (bench représentatif du palier 2)
-
-Le wrapper `matrix-crypto-wasm` expose en plus, au niveau vodozemac (pas encore via `OlmMachine`) :
-`olm_session_bench` (conversations Olm complètes : comptes, session, premier message PreKey, messages en alternance)
-et `olm_fanout_prepare` / `olm_fanout_run` (équivalent d'un partage de clé de salon : une session sortante + un
-chiffrement par appareil). Endpoints de `quarkus-olm` : `/olm/conversations` et `/olm/fanout` ; `measure.sh` les appelle.
-Référence hors JVM (Node/V8, build sans LTO, mesuré à la création) : ~9 ms par conversation, ~0,56 ms par appareil.
-
-## Expériences d'optimisation (vitesse ou taille du module Wasm)
-
-`matrix-crypto-wasm` expose deux réglages : `-Dwasm.opt.level=s|3` (niveau rustc ; `s` = taille, `3` = vitesse) et
-`-Dwasm.opt.flags=-Oz|-O3|none` (options de `wasm-opt`, paquet `binaryen`, utilisé s'il est installé ; `none` l'ignore).
-`quarkus-olm/experiment.sh` compare plusieurs réglages bout en bout (wasm, natif, mesures JVM et natif) :
-```bash
-# si "apt install binaryen" échoue : binaire officiel (testé : version_132), sans droits root
 curl -L -o /tmp/binaryen.tgz https://github.com/WebAssembly/binaryen/releases/download/version_132/binaryen-version_132-x86_64-linux.tar.gz
 mkdir -p ~/.local/bin && tar -xzf /tmp/binaryen.tgz -C /tmp binaryen-version_132/bin/wasm-opt \
   && cp /tmp/binaryen-version_132/bin/wasm-opt ~/.local/bin/ && wasm-opt --version
-quarkus-olm/experiment.sh                    # défaut : "s none", "s -Oz", "3 none", "3 -O3"
-quarkus-olm/experiment.sh "3 none" "3 -O3"   # réglages personnalisés
 ```
+**wabt** : paquet `wabt` de la distribution, ou binaire des releases GitHub de WebAssembly/wabt.
 
-### Piège rencontré : classes générées périmées
-`quarkus-chicory` 0.0.1 écrit ses classes dans `target/classes` sans supprimer celles d'un build précédent, puis les embarque
-toutes. Quand on change de module Wasm sans `clean`, des classes périmées (par exemple `OlmModuleMachineDispatch_4096`) font échouer
-`native-image` (« Discovered unresolved method … OlmModuleMachineFuncGroup_0.call_4968 »). Toujours faire `clean` quand le `.wasm` change.
+**Réseau** : Maven Central, crates.io, github.com (clone et releases), static.rust-lang.org (rustup).
+**Ressources** : `export MAVEN_OPTS=-Xmx4g` conseillé (ou `-Xmx4g` seul dans `.mvn/jvm.config`, jamais une ligne `MAVEN_OPTS=…` : Maven échoue alors avec `ClassNotFoundException`).
+Le dossier `matrix-crypto-wasm-jvm/target/` contient le dépôt cloné et le cache cargo (plusieurs Go) ; le premier build télécharge et compile des centaines de crates (plusieurs minutes),
+les suivants prennent environ 25 s (mesuré : 25 à 38 s).
 
-## Piste JVM : `-XX:-DontCompileHugeMethods`
-Par défaut, HotSpot ne compile pas (JIT) les méthodes de plus de 8 000 octets de bytecode. Les fonctions Wasm compilées en Java peuvent
-dépasser cette taille et rester interprétées par la JVM. Premier essai (module « 3 -O3 », une mesure) : partage de clé vers 50 appareils
-115,8 ms -> 71,1 ms avec le drapeau, mémoire +16 %. À confirmer sur le réglage retenu : `quarkus-olm/jvm-experiment.sh` (JVM seule, 3 mesures par cas,
-médianes affichées à la fin). Ce drapeau ne se règle qu'au lancement de la JVM : à documenter pour les utilisateurs de la lib.
+## 5. Commandes courantes
 
-## Réglages retenus pour la JVM pure (médianes de 3 mesures, 50 appareils)
-| réglage | drapeau | machine | conversation | partage de clé |
-|---|---|---|---|---|
-| `s` sans wasm-opt | défaut | 13,3 | 31,9 | 96,8 |
-| `s` sans wasm-opt | `-XX:-DontCompileHugeMethods` | 12,9 | 22,8 | 85,6 |
-| `s` + `-Oz` | défaut | 10,2 | 28,7 | 100,8 |
-| `s` + `-Oz` | `-XX:-DontCompileHugeMethods` | 11,1 | 27,9 | 94,9 |
-| `3` sans wasm-opt | défaut | 14,3 | 33,0 | 115,6 |
-| `3` sans wasm-opt | `-XX:-DontCompileHugeMethods` | 14,7 | 23,9 | 85,5 |
+```bash
+tools/check-prereqs.sh                                   # outils présents et versions
+./mvnw verify                                            # build et tests : hôte, puis variante JVM
+./mvnw verify -Dwasm.opt.required=true                   # build de RELEASE : échec si wasm-opt est absent
+./mvnw verify -pl matrix-crypto-wasm-jvm -am -Dtchap.bench=true [-Dtchap.bench.members=10] [-Dtchap.bench.messages=100]   # mesures (affiche [bench] …)
+./mvnw verify -Dskip.rust=true                           # rejoue Java et tests sans relancer cargo
+./mvnw verify -Dwasm.lto=false                           # build plus rapide et moins gourmand, module plus gros
+node matrix-crypto-wasm-host/tools/e2e-node.mjs matrix-crypto-wasm-jvm/target/matrix-rust-sdk/target/wasm32-wasip1/release/tchap_crypto_wasm.wasm   # test hors JVM
+```
+Le jar est `matrix-crypto-wasm-jvm/target/matrix-crypto-wasm-jvm-0.1.0-SNAPSHOT.jar`. Le module Wasm est dans `matrix-crypto-wasm-jvm/target/matrix-rust-sdk/target/wasm32-wasip1/release/`.
+**Ne pas lancer `clean` sur `matrix-crypto-wasm-jvm`** sans raison : il supprime le dépôt cloné et le cache cargo (nouveau clonage et recompilation complète).
 
-Retenu : `opt-level=s` + `wasm-opt -Oz` (module le plus petit, sans effet notable du drapeau JVM). Le drapeau n'aide nettement que les modules
-très inlinés (`opt-level=3`). Pour un jar de release : `-Dwasm.opt.required=true` (échec si wasm-opt est absent, build reproductible).
+## 6. Réglages du build (propriétés Maven, `-Dpropriété=valeur`)
 
-## Vérifier l'arborescence après avoir écrasé les fichiers avec un nouveau zip
-Décompresser un zip par-dessus un répertoire existant n'efface pas les fichiers devenus inutiles. `tools/check-tree.sh` compare le répertoire au
-`MANIFEST.txt` du zip (SHA-256 de chaque fichier) et affiche : `MODIFIÉ`, `MANQUANT`, `EN PLUS` (reliquats ou fichiers à vous). Il ignore `target/`, `.git`, `.mvn`,
-`mvnw*`, les `.wasm` générés et `quarkus-olm/experiments-results/`. `tree` n'affiche pas les fichiers cachés : utiliser `tree -a -I target` pour les voir.
+| Propriété | Défaut | Effet |
+|---|---|---|
+| `wasm.opt.level` | `s` | niveau d'optimisation de rustc (`s` : taille ; `3` : vitesse, plus gros ; retenu pour la JVM : `s`) |
+| `wasm.opt.flags` | `-Oz` | options de `wasm-opt` ; `none` pour ne pas l'utiliser |
+| `wasm.opt.features` | liste explicite | fonctionnalités Wasm passées à `wasm-opt` (voir §7, ne jamais utiliser « all features ») |
+| `wasm.opt.required` | `false` | `true` : le build échoue si `wasm-opt` est absent ou échoue (releases reproductibles) |
+| `wasm.lto` | `true` | LTO : module plus petit, build plus long et plus gourmand |
+| `skip.rust` | `false` | `true` : ne relance ni clone, ni patch, ni cargo |
+| `matrix-rust.tag` | `matrix-sdk-crypto-0.19.0` | version de `matrix-sdk-crypto` (dans `pom.xml`) |
+| `tchap.groupId`, `tchap.matrix.version` | `fr.gouv.tchap`, `0.1.0-SNAPSHOT` | coordonnées de `matrix-client-api` et `matrix-transport-api` |
+| `tchap.bench`, `tchap.bench.members`, `tchap.bench.messages` | `false`, 10, 100 | test de mesure (désactivé par défaut) |
+| `tchap.wasm.node` | absent | chemin d'un `.wasm` pour `NodeEndToEndTest` (ignoré sinon) |
 
-## Modules d'implémentation du chiffrement (étape 2)
-`api-additions/` (sources à copier dans vos modules API), `matrix-crypto-wasm-host/` (hôte Java commun et sources Rust), `matrix-crypto-wasm-jvm/` (variante JVM) et le `pom.xml` racine
-qui les agrège. Détails, branchement et état de vérification : `notes/etape2-integration.md`.
+## 7. Décisions et pièges (à ne pas redécouvrir)
+
+1. **`matrix-sdk-common` exige sa feature `js`** pour compiler vers une cible wasm : elle est activée sur ce crate **seulement**. Ne jamais activer `matrix-sdk-crypto/js` : elle bascule l'aléa sur JavaScript. Configuration non officielle.
+2. **Patch `matrix-sdk-common-wasi.patch`** : sous WASI, `spawn`, `timeout` et `sleep` appelaient JavaScript et plantaient (trappe) dès `get_missing_sessions`, le partage de clé ou le traitement de `keys/query`.
+   Le patch remplace `spawn` par une tâche avancée quand son résultat est attendu, `timeout` par un seul sondage, `sleep` par un no-op. À revérifier à chaque nouveau tag (§8).
+3. **Ordre obligatoire avant de chiffrer** (fait par `WasmCryptoService.prepareRoom`) : `update_tracked_users`, exécuter les requêtes (`keys/query`), `get_missing_sessions`, `share_room_key`, puis `encrypt`.
+   `encrypt` sans clé partagée provoque une trappe Wasm ; après une trappe le service passe en état `broken` et doit être recréé.
+4. **`wasm-opt` : jamais l'option « all features »** : un binaryen récent écrit alors un encodage expérimental des imports et le module devient invalide. Les fonctionnalités sont listées explicitement,
+   car le profil release supprime la section `target_features`.
+5. **Réglages retenus pour la JVM** : `opt-level=s` + `wasm-opt -Oz`. Le drapeau JVM `-XX:-DontCompileHugeMethods` n'apporte rien (mesuré) : ne pas l'utiliser. Ne pas pré-déclarer `interpretedFunctions` :
+   les index (12 et 1070 aujourd'hui) changent à chaque build ; le niveau `WARN` signale toute nouvelle fonction trop grosse.
+6. **Variante native (à venir)** : `opt-level=3` a donné environ −28 % de temps en natif (essai n° 2). Avec `quarkus-chicory`, faire `clean` quand le `.wasm` change (classes générées périmées embarquées dans l'image).
+7. **Store crypto en mémoire** : voir la condition de validation (§1). Un message reçu avant un redémarrage n'est plus déchiffrable après.
+8. **Java 25** : avertissements `org.jboss.threads` dans les essais Quarkus ; sans conséquence.
+
+## 8. Passer à une nouvelle version de `matrix-sdk-crypto`
+
+1. Modifier `matrix-rust.tag` dans `pom.xml`. Tags disponibles : `git ls-remote --tags https://github.com/matrix-org/matrix-rust-sdk | grep matrix-sdk-crypto-`.
+2. **Supprimer le clone** `rm -rf matrix-crypto-wasm-jvm/target/matrix-rust-sdk` : sinon le build répond « déjà présent, skip clone » et garde l'ancienne version.
+3. `./mvnw verify -Dwasm.opt.required=true`, puis traiter dans l'ordre : le patch ne s'applique plus (adapter les trois fichiers de `matrix-sdk-common`) ;
+   le crate ne compile plus (se caler sur `bindings/matrix-sdk-crypto-ffi/src/machine.rs` du même tag) ; imports non WASI ; nouveaux avertissements « interpreted mode ».
+4. Chercher de nouveaux appels JavaScript non patchés : `grep -rn "gloo\|wasm_bindgen\|js_sys" crates/matrix-sdk-crypto/src crates/matrix-sdk-common/src` dans le clone.
+5. Relancer les mesures (§5) et comparer à `notes/etape2-integration.md`.
+
+## 9. Documentation et suivi
+
+| Fichier | Contenu |
+|---|---|
+| `TODO.md` | ce qui reste à faire, dans l'ordre |
+| `notes/architecture-modules-crypto.md` | modules, API, schéma commun avec Vert.x et les magasins, configuration `crypto.*`, règles de démarrage |
+| `notes/etape2-integration.md` | ce qui est livré, comment brancher le bot (4 accroches), mesures Chicory, limites |
+| `notes/essais-preliminaires.md` | ancien README : commandes et résultats des deux essais préliminaires |
+| `notes/evaluer-reponse-graalwasm.md` | réponse GraalWasm à évaluer plus tard, avec grille |
+
+## 10. Historique des essais (résumé des mesures)
+
+- **Essai n° 1** (vodozemac, Megolm, module de 331 Ko) : Chicory en AOT ≈ 12× plus rapide que l'interpréteur (121 ms → 10,5 ms par aller-retour de 2 Ko) ; Quarkus natif OK, ≈ 4,6 ms, comme la JVM.
+- **Essai n° 2** (`OlmMachine`, module de 1,2 Mo) : Quarkus natif : image ≈ 78 Mo, démarrage ≈ 14 ms, 71 à 111 Mo de mémoire ; en natif la crypto répétée est 2 à 4× plus lente qu'en JVM ;
+  `opt-level=3` ≈ −28 % en natif ; `wasm-opt -Oz` ≈ −19 % de taille du module ; le drapeau `-XX:-DontCompileHugeMethods` ne sert à rien.
