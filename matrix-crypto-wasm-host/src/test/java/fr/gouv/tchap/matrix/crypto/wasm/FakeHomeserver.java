@@ -102,7 +102,11 @@ public final class FakeHomeserver {
 
 		if (path.endsWith("/keys/upload")) {
 			JsonNode deviceKeys = b.get("device_keys");
-			if (deviceKeys != null && !deviceKeys.isNull()) {
+			if (deviceKeys != null && deviceKeys.isNull()) {
+				// Comme Synapse : un null explicite est refusé (un champ absent est accepté)
+				throw new IOException("HTTP 400: {\"errcode\":\"M_INVALID_PARAM\",\"error\":\"device_keys must not be null\"}");
+			}
+			if (deviceKeys != null) {
 				devices.computeIfAbsent(deviceKeys.get("user_id").asText(), u -> new HashMap<>())
 						.put(deviceKeys.get("device_id").asText(), deviceKeys);
 			}

@@ -12,9 +12,11 @@ import fr.gouv.tchap.matrix.event.MatrixEvent;
 import java.io.IOException;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -228,15 +230,40 @@ public class WasmCryptoService implements CryptoService {
 	private CompletionStage<Void> execute(JsonNode request) {
 		String method = request.get("method").asText();
 		String path = request.get("path").asText();
-		JsonNode bodyNode = request.get("body");
-		String body = bodyNode == null || bodyNode.isNull() ? null : bodyNode.toString();
 		String requestId = request.get("request_id").asText();
 		String kind = request.get("kind").asText();
+		String body = requestBody(kind, request.get("body"));
 		return context.requests().request(method, path, body)
 				.thenCompose(response -> call("mark_request_as_sent",
 						obj().put("request_id", requestId).put("kind", kind).put("response",
 								response == null ? "{}" : response)))
 				.thenApply(v -> null);
+	}
+
+	/**
+	 * Corps à envoyer pour une requête émise par le module. Pour
+	 * {@code keys_upload}, les champs {@code null} sont retirés : une fois
+	 * l'appareil publié, le module n'envoie plus que des clés à usage unique, avec
+	 * {@code "device_keys": null}, ce que Synapse refuse
+	 * ({@code M_INVALID_PARAM: device_keys must not be null}). Le nœud reçu n'est
+	 * pas modifié.
+	 */
+	static String requestBody(String kind, JsonNode bodyNode) {
+		if (bodyNode == null || bodyNode.isNull()) {
+			return null;
+		}
+		if ("keys_upload".equals(kind) && bodyNode instanceof ObjectNode object) {
+			ObjectNode copy = object.deepCopy();
+			List<String> nulls = new ArrayList<>();
+			copy.fieldNames().forEachRemaining(name -> {
+				if (copy.get(name).isNull()) {
+					nulls.add(name);
+				}
+			});
+			copy.remove(nulls);
+			return copy.toString();
+		}
+		return bodyNode.toString();
 	}
 
 	/**
