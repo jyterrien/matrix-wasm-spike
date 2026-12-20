@@ -12,6 +12,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -35,6 +36,8 @@ public final class FakeHomeserver {
 
 	private final Map<String, Map<String, JsonNode>> devices = new HashMap<>();
 	private final Map<String, Deque<Map.Entry<String, JsonNode>>> oneTimeKeys = new HashMap<>();
+	/** Toutes les clés à usage unique jamais publiées, par appareil : elles ne peuvent plus changer de valeur. */
+	private final Map<String, Map<String, JsonNode>> uploadedOneTimeKeys = new HashMap<>();
 	private final Map<String, List<JsonNode>> toDevice = new HashMap<>();
 	private final Map<String, Set<String>> members = new HashMap<>();
 	private final List<String> requests = new ArrayList<>();
@@ -112,7 +115,21 @@ public final class FakeHomeserver {
 			}
 			Deque<Map.Entry<String, JsonNode>> queue = oneTimeKeys.computeIfAbsent(userId + "|" + deviceId,
 					k -> new ArrayDeque<>());
-			b.path("one_time_keys").fields().forEachRemaining(e -> queue.add(Map.entry(e.getKey(), e.getValue())));
+			// Comme Synapse : un identifiant de clé déjà publié avec une AUTRE valeur est refusé (même valeur : ignoré)
+			Map<String, JsonNode> everUploaded = uploadedOneTimeKeys.computeIfAbsent(userId + "|" + deviceId,
+					k -> new HashMap<>());
+			Iterator<Map.Entry<String, JsonNode>> uploads = b.path("one_time_keys").fields();
+			while (uploads.hasNext()) {
+				Map.Entry<String, JsonNode> upload = uploads.next();
+				JsonNode known = everUploaded.get(upload.getKey());
+				if (known == null) {
+					everUploaded.put(upload.getKey(), upload.getValue());
+					queue.add(Map.entry(upload.getKey(), upload.getValue()));
+				} else if (!known.equals(upload.getValue())) {
+					throw new IOException("HTTP 400: {\"errcode\":\"M_UNKNOWN\",\"error\":\"One time key "
+							+ upload.getKey() + " already exists.\"}");
+				}
+			}
 			ObjectNode out = JSON.createObjectNode();
 			out.putObject("one_time_key_counts").put("signed_curve25519", queue.size());
 			return out.toString();

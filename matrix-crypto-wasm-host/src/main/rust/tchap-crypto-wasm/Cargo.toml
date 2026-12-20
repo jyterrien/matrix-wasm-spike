@@ -11,6 +11,11 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 matrix-sdk-crypto.workspace = true
+# Store persistant (store.rs) : chiffrement des valeurs au repos et trait CryptoStore.
+matrix-sdk-store-encryption.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+zeroize.workspace = true
 # IMPORTANT : matrix-sdk-common refuse (build.rs) toute cible wasm32 sans sa feature `js`, et son code wasm appelle
 # wasm_bindgen_futures. On active donc `js` ICI, sur matrix-sdk-common SEULEMENT.
 # NE PAS activer la feature `js` de matrix-sdk-crypto : elle basculerait vodozemac/ruma sur un aléa JavaScript.

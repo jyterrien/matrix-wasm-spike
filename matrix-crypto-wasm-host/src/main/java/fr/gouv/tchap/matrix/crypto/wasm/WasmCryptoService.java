@@ -7,11 +7,14 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import fr.gouv.tchap.matrix.crypto.CryptoContext;
 import fr.gouv.tchap.matrix.crypto.CryptoException;
 import fr.gouv.tchap.matrix.crypto.CryptoService;
+import fr.gouv.tchap.matrix.crypto.CryptoStateStore;
 import fr.gouv.tchap.matrix.crypto.DecryptionResult;
 import fr.gouv.tchap.matrix.event.MatrixEvent;
 import java.io.IOException;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.Base64;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Iterator;
@@ -63,6 +66,8 @@ public class WasmCryptoService implements CryptoService {
 	private static final int MAX_CLAIM_ROUNDS = 5;
 
 	private final String name;
+	private static final System.Logger LOG = System.getLogger(WasmCryptoService.class.getName());
+
 	private final Supplier<WasmInvoker> invokerFactory;
 	private final Executor callbacks;
 	private final ExecutorService cryptoThread = Executors.newSingleThreadExecutor(r -> {
@@ -124,9 +129,11 @@ public class WasmCryptoService implements CryptoService {
 						.failedFuture(new IllegalStateException("Le service de chiffrement est déjà démarré"));
 			}
 			this.context = ctx;
-			return CompletableFuture.runAsync(() -> this.invoker = invokerFactory.get(), cryptoThread)
-					.thenCompose(v -> call("machine_new",
-							obj().put("user_id", ctx.userId()).put("device_id", ctx.deviceId())))
+			// La lecture de l'état bloque : elle se fait sur le thread crypto, comme le contrat de CryptoStateStore
+			return CompletableFuture.supplyAsync(() -> {
+				this.invoker = invokerFactory.get();
+				return machineNewRequest(ctx);
+			}, cryptoThread).thenCompose(request -> call("machine_new", request)).thenAccept(this::logRestore)
 					.thenCompose(v -> pump()).thenRun(() -> started = true);
 		});
 	}
@@ -352,6 +359,84 @@ public class WasmCryptoService implements CryptoService {
 
 	// ------------------------------------------------------------------ mécanique
 
+	/** Clés du magasin que le module sait relire ; les autres (d'une autre version, d'un autre usage) sont ignorées. */
+	private static boolean isModuleKey(String key) {
+		return key.equals("cipher") || key.equals("account") || key.startsWith("session:") || key.startsWith("igs:");
+	}
+
+	/**
+	 * Requête {@code machine_new} : identité, et, si l'application fournit une clé, la clé et tout l'état relu du
+	 * magasin. Sans clé, l'état n'est pas conservé.
+	 */
+	private ObjectNode machineNewRequest(CryptoContext ctx) {
+		ObjectNode request = obj().put("user_id", ctx.userId()).put("device_id", ctx.deviceId());
+		byte[] key = ctx.storeKey();
+		if (key == null) {
+			return request;
+		}
+		try {
+			request.put("store_key", Base64.getEncoder().encodeToString(key));
+			ObjectNode state = request.putObject("state");
+			CryptoStateStore store = ctx.store();
+			for (String name : store.keys("")) {
+				if (isModuleKey(name)) {
+					store.get(name).ifPresent(value -> state.put(name, Base64.getEncoder().encodeToString(value)));
+				}
+			}
+			return request;
+		} catch (RuntimeException e) {
+			throw new CryptoException("store_failed", "Lecture de l'état du chiffrement impossible : " + e.getMessage(),
+					e);
+		} finally {
+			Arrays.fill(key, (byte) 0);
+		}
+	}
+
+	private void logRestore(JsonNode created) {
+		if (!created.path("persistent").asBoolean(false)) {
+			LOG.log(System.Logger.Level.INFO,
+					"Encryption state is not persisted (no store key): a restart creates a new identity");
+			return;
+		}
+		JsonNode restored = created.path("restored");
+		if (!restored.path("account").asBoolean(false)) {
+			LOG.log(System.Logger.Level.INFO, "New encryption identity created");
+			return;
+		}
+		LOG.log(System.Logger.Level.INFO, "Encryption state restored ({0} Olm session(s), {1} room key(s))",
+				restored.path("sessions").asInt(), restored.path("group_sessions").asInt());
+		if (restored.path("skipped").asInt() > 0) {
+			LOG.log(System.Logger.Level.WARNING, "{0} unreadable item(s) of the encryption state were ignored",
+					restored.path("skipped").asInt());
+		}
+	}
+
+	/**
+	 * Applique au magasin les écritures consignées par le module (clé {@code store_ops}). Avant d'utiliser le
+	 * résultat de l'opération : l'état durable doit être écrit avant que les clés ne soient publiées. Un échec
+	 * d'écriture rend le service inutilisable : continuer ferait publier des clés absentes de l'état conservé.
+	 */
+	private void applyStoreOps(JsonNode ops) {
+		if (!ops.isArray() || ops.isEmpty() || context == null) {
+			return;
+		}
+		CryptoStateStore store = context.store();
+		try {
+			for (JsonNode op : ops) {
+				String key = op.path("key").asText();
+				switch (op.path("op").asText()) {
+					case "put" -> store.put(key, Base64.getDecoder().decode(op.path("value").asText()));
+					case "delete" -> store.delete(key);
+					default -> throw new IllegalStateException("écriture inconnue : " + op.path("op").asText());
+				}
+			}
+		} catch (RuntimeException e) {
+			fatal = e;
+			throw new CryptoException("store_failed",
+					"Écriture de l'état du chiffrement impossible, le service est arrêté : " + e.getMessage(), e);
+		}
+	}
+
 	private void requireStarted() {
 		if (!started) {
 			throw new CryptoException("not_started", "Le service de chiffrement n'est pas démarré");
@@ -391,6 +476,7 @@ public class WasmCryptoService implements CryptoService {
 		} catch (IOException e) {
 			throw new CryptoException("bad_response", "Réponse du module Wasm illisible", e);
 		}
+		applyStoreOps(envelope.path("store_ops"));
 		if (!envelope.path("ok").asBoolean(false)) {
 			throw new CryptoException(envelope.path("code").asText("error"),
 					envelope.path("error").asText("erreur du module Wasm"));

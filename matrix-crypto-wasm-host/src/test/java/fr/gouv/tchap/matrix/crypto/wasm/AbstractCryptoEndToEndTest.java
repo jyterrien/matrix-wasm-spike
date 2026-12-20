@@ -16,6 +16,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Arrays;
 import java.util.Optional;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
@@ -204,6 +205,102 @@ public abstract class AbstractCryptoEndToEndTest {
 		return service;
 	}
 
+	// ------------------------------------------------------------------ état conservé
+
+	private static final byte[] STATE_KEY = new byte[32];
+	static {
+		for (int i = 0; i < STATE_KEY.length; i++) {
+			STATE_KEY[i] = (byte) (i + 1);
+		}
+	}
+
+	@Test
+	public void restartedDeviceKeepsItsIdentityAndItsRoomKeys() throws Exception {
+		server.setMembers(ROOM, ALICE, BOB);
+		WasmCryptoService alice = boot(ALICE, "ALICEDEV");
+		MemoryStore bobState = new MemoryStore();
+		WasmCryptoService bob = bootWith(BOB, "BOBDEV", bobState, STATE_KEY);
+
+		String first = await(alice.encrypt(ROOM, "m.room.message", "{\"msgtype\":\"m.text\",\"body\":\"avant\"}"));
+		String second = await(alice.encrypt(ROOM, "m.room.message", "{\"msgtype\":\"m.text\",\"body\":\"après\"}"));
+		await(bob.onSync(server.syncFor(BOB, "BOBDEV"))); // Bob reçoit la clé de salon, puis s'arrête sans rien lire
+		bob.close();
+
+		// Même appareil, même état : le serveur refuserait de nouvelles clés à usage unique de mêmes identifiants
+		WasmCryptoService bobAgain = bootWith(BOB, "BOBDEV", bobState, STATE_KEY);
+
+		DecryptionResult one = await(bobAgain.decrypt(encryptedEvent("$e1", ALICE, first)));
+		assertEquals(DecryptionResult.Status.DECRYPTED, one.status(), one.error());
+		assertEquals("avant", JSON.readTree(one.contentJson()).get("body").asText());
+		DecryptionResult two = await(bobAgain.decrypt(encryptedEvent("$e2", ALICE, second)));
+		assertEquals("après", JSON.readTree(two.contentJson()).get("body").asText());
+	}
+
+	@Test
+	public void stateIsEncryptedAtRest() throws Exception {
+		server.setMembers(ROOM, ALICE, BOB);
+		WasmCryptoService alice = boot(ALICE, "ALICEDEV");
+		MemoryStore bobState = new MemoryStore();
+		WasmCryptoService bob = bootWith(BOB, "BOBDEV", bobState, STATE_KEY);
+		await(alice.encrypt(ROOM, "m.room.message", "{\"msgtype\":\"m.text\",\"body\":\"x\"}"));
+		await(bob.onSync(server.syncFor(BOB, "BOBDEV")));
+
+		assertTrue(bobState.snapshot().containsKey("cipher"));
+		assertTrue(bobState.snapshot().containsKey("account"));
+		assertTrue(bobState.snapshot().keySet().stream().anyMatch(k -> k.startsWith("igs:")), "la clé de salon est conservée");
+		for (Map.Entry<String, byte[]> entry : bobState.snapshot().entrySet()) {
+			String raw = new String(entry.getValue(), java.nio.charset.StandardCharsets.ISO_8859_1);
+			assertFalse(raw.contains("example.org"), entry.getKey() + " ne doit rien contenir de lisible");
+			assertFalse(raw.contains("BOBDEV"), entry.getKey() + " ne doit rien contenir de lisible");
+		}
+	}
+
+	@Test
+	public void stateWithAnotherKeyIsRefusedAndLeftUntouched() throws Exception {
+		MemoryStore bobState = new MemoryStore();
+		bootWith(BOB, "BOBDEV", bobState, STATE_KEY).close();
+		Map<String, byte[]> before = bobState.snapshot();
+		byte[] otherKey = Arrays.copyOf(STATE_KEY, STATE_KEY.length);
+		otherKey[0] ^= 0x7f;
+
+		CryptoException e = org.junit.jupiter.api.Assertions.assertThrows(CryptoException.class,
+				() -> bootWith(BOB, "BOBDEV", bobState, otherKey));
+
+		assertEquals("state_unreadable", e.code());
+		assertEquals(before.keySet(), bobState.snapshot().keySet());
+		for (String key : before.keySet()) {
+			assertTrue(Arrays.equals(before.get(key), bobState.snapshot().get(key)), key + " modifié");
+		}
+	}
+
+	@Test
+	public void stateOfAnotherDeviceIsRefused() throws Exception {
+		MemoryStore bobState = new MemoryStore();
+		bootWith(BOB, "BOBDEV", bobState, STATE_KEY).close();
+
+		CryptoException e = org.junit.jupiter.api.Assertions.assertThrows(CryptoException.class,
+				() -> bootWith(BOB, "AUTREAPPAREIL", bobState, STATE_KEY));
+
+		assertEquals("identity_mismatch", e.code());
+	}
+
+	@Test
+	public void keyOfTheWrongSizeIsRefused() {
+		CryptoException e = org.junit.jupiter.api.Assertions.assertThrows(CryptoException.class,
+				() -> bootWith(BOB, "BOBDEV", new MemoryStore(), new byte[16]));
+
+		assertEquals("invalid_store_key", e.code());
+	}
+
+	private WasmCryptoService bootWith(String user, String device, MemoryStore store, byte[] key) throws Exception {
+		WasmCryptoService service = new WasmCryptoService("test", invokerFactory());
+		started.add(service);
+		await(service.start(new CryptoContext(user, device, server.executorFor(user, device), store, key)));
+		await(service.onSync(server.syncFor(user, device)));
+		await(service.onSync(server.syncFor(user, device)));
+		return service;
+	}
+
 	private static MatrixEvent encryptedEvent(String id, String sender, String contentJson) {
 		return new MatrixEvent(id, ROOM, sender, "m.room.encrypted", contentJson, Instant.now());
 	}
@@ -223,6 +320,13 @@ public abstract class AbstractCryptoEndToEndTest {
 
 	private static final class MemoryStore implements CryptoStateStore {
 		private final Map<String, byte[]> data = new HashMap<>();
+
+		/** Copie du contenu, pour vérifier ce qui est écrit. */
+		Map<String, byte[]> snapshot() {
+			Map<String, byte[]> copy = new HashMap<>();
+			data.forEach((k, v) -> copy.put(k, v.clone()));
+			return copy;
+		}
 
 		@Override
 		public Optional<byte[]> get(String key) {

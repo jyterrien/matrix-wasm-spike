@@ -37,6 +37,14 @@ use ruma::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use matrix_sdk_crypto::{
+    Account, OlmMachineBuilder,
+    olm::{InboundGroupSession, PickledAccount, PickledInboundGroupSession, PickledSession, Session},
+};
+use matrix_sdk_store_encryption::StoreCipher;
+
+use crate::store::{ACCOUNT_KEY, CIPHER_KEY, GROUP_SESSION_PREFIX, PersistentStore, SESSION_PREFIX, StoreOp, push_op};
 use crate::{OpErr, set_machine, with_machine};
 
 const API: &str = "/_matrix/client/v3";
@@ -71,18 +79,145 @@ fn pct(s: &str) -> String {
 
 // ---------------------------------------------------------------- machine
 
+/// Ce que `machine_new` a relu du magasin de l'hôte.
+#[derive(Default)]
+struct Restored {
+    account: bool,
+    sessions: usize,
+    group_sessions: usize,
+    /// Éléments illisibles, ignorés (sessions seulement : un compte illisible fait échouer le démarrage).
+    skipped: usize,
+}
+
+/// Crée la machine. Avec `store_key` (32 octets, base64), l'état durable est relu de `state` (contenu du magasin de
+/// l'hôte : clé -> valeur en base64) et tout changement ultérieur est consigné dans `store_ops` (voir `store.rs`).
+/// Sans `store_key`, l'état reste en mémoire.
 pub fn machine_new(req: &str) -> Result<Value, OpErr> {
     #[derive(Deserialize)]
     struct R {
         user_id: String,
         device_id: String,
+        #[serde(default)]
+        store_key: Option<String>,
+        #[serde(default)]
+        state: BTreeMap<String, String>,
     }
     let r: R = parse(req)?;
     let user_id = UserId::parse(&r.user_id).map_err(|e| OpErr::new("invalid_user_id", e.to_string()))?;
     let device_id = OwnedDeviceId::from(r.device_id);
-    // Store en mémoire (OlmMachine::new). Le store persistant viendra à l'étape 3.
-    set_machine(block_on(OlmMachine::new(&user_id, &device_id)));
-    Ok(json!({ "created": true }))
+
+    let Some(store_key) = r.store_key else {
+        set_machine(block_on(OlmMachine::new(&user_id, &device_id)));
+        return Ok(json!({ "created": true, "persistent": false }));
+    };
+    let key = STANDARD
+        .decode(store_key.as_bytes())
+        .map_err(|_| OpErr::new("invalid_store_key", "la clé de l'état n'est pas en base64"))?;
+    if key.len() != 32 {
+        return Err(OpErr::new("invalid_store_key", format!("la clé de l'état fait {} octets au lieu de 32", key.len())));
+    }
+
+    let (store, restored) = open_store(&key, &r.state, &user_id, &device_id)?;
+    let machine = block_on(OlmMachineBuilder::new(&user_id, &device_id).with_crypto_store(store).build())
+        .map_err(|e| OpErr::new("store_error", e.to_string()))?;
+    set_machine(machine);
+    Ok(json!({
+        "created": !restored.account,
+        "persistent": true,
+        "restored": {
+            "account": restored.account,
+            "sessions": restored.sessions,
+            "group_sessions": restored.group_sessions,
+            "skipped": restored.skipped,
+        },
+    }))
+}
+
+fn b64(value: &str, what: &str) -> Result<Vec<u8>, OpErr> {
+    STANDARD.decode(value.as_bytes()).map_err(|_| OpErr::new("state_corrupt", format!("{what} : base64 invalide")))
+}
+
+/// Ouvre le store : relit le chiffre, le compte, les sessions. Un état dont la clé est mauvaise, ou qui appartient à un
+/// autre appareil, est REFUSÉ : repartir d'une identité neuve pour le même appareil ferait échouer la publication des
+/// clés et ferait perdre les clés de salon.
+fn open_store(
+    key: &[u8],
+    state: &BTreeMap<String, String>,
+    user_id: &UserId,
+    device_id: &ruma::DeviceId,
+) -> Result<(PersistentStore, Restored), OpErr> {
+    let cipher = match state.get(CIPHER_KEY) {
+        Some(encoded) => StoreCipher::import_with_key(key, &b64(encoded, CIPHER_KEY)?).map_err(|_| {
+            OpErr::new("state_unreadable", "clé de l'état incorrecte, ou état corrompu : il n'a pas été modifié")
+        })?,
+        None if state.is_empty() => {
+            let cipher = StoreCipher::new().map_err(err)?;
+            let exported = cipher.export_with_key(key).map_err(err)?;
+            push_op(StoreOp::Put { key: CIPHER_KEY.to_owned(), value: exported });
+            cipher
+        }
+        None => {
+            return Err(OpErr::new(
+                "state_unreadable",
+                "l'état contient des données mais pas son chiffre : refus de repartir d'une identité neuve",
+            ));
+        }
+    };
+    let store = PersistentStore::new(Some(cipher));
+    let mut restored = Restored::default();
+
+    let Some(account_value) = state.get(ACCOUNT_KEY) else {
+        // Chiffre sans compte : arrêt entre deux écritures du tout premier démarrage. Rien à reprendre.
+        return Ok((store, restored));
+    };
+    let pickled: PickledAccount = store
+        .open(&b64(account_value, ACCOUNT_KEY)?)
+        .map_err(|e| OpErr::new("state_corrupt", format!("compte illisible : {e}")))?;
+    if pickled.user_id.as_str() != user_id.as_str() || pickled.device_id.as_str() != device_id.as_str() {
+        return Err(OpErr::new(
+            "identity_mismatch",
+            format!(
+                "l'état conservé appartient à {}/{}, pas à {}/{}",
+                pickled.user_id, pickled.device_id, user_id, device_id
+            ),
+        ));
+    }
+    let account = Account::from_pickle(pickled)
+        .map_err(|e| OpErr::new("state_corrupt", format!("compte illisible : {e}")))?;
+    let device_keys = account.device_keys();
+
+    let mut sessions = Vec::new();
+    let mut group_sessions = Vec::new();
+    for (name, value) in state {
+        if name.starts_with(SESSION_PREFIX) {
+            let parsed = b64(value, name).and_then(|bytes| {
+                let pickle =
+                    store.open::<PickledSession>(&bytes).map_err(|e| OpErr::new("state_corrupt", e))?;
+                Session::from_pickle(device_keys.clone(), pickle)
+                    .map_err(|e| OpErr::new("state_corrupt", e.to_string()))
+            });
+            match parsed {
+                Ok(session) => sessions.push(session),
+                Err(_) => restored.skipped += 1,
+            }
+        } else if name.starts_with(GROUP_SESSION_PREFIX) {
+            let parsed = b64(value, name).and_then(|bytes| {
+                let pickle = store
+                    .open::<PickledInboundGroupSession>(&bytes)
+                    .map_err(|e| OpErr::new("state_corrupt", e))?;
+                InboundGroupSession::from_pickle(pickle).map_err(|e| OpErr::new("state_corrupt", e.to_string()))
+            });
+            match parsed {
+                Ok(session) => group_sessions.push(session),
+                Err(_) => restored.skipped += 1,
+            }
+        }
+    }
+    restored.account = true;
+    restored.sessions = sessions.len();
+    restored.group_sessions = group_sessions.len();
+    block_on(store.restore(account, sessions, group_sessions)).map_err(|e| OpErr::new("store_error", e.to_string()))?;
+    Ok((store, restored))
 }
 
 pub fn identity_keys() -> Result<Value, OpErr> {

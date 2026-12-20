@@ -6,10 +6,12 @@
 //! * `invoke(op_ptr, op_len, req_ptr, req_len) -> u64` : dispatch JSON ; retour `(ptr << 32) | len`
 //!   d'un buffer JSON que l'HÔTE doit libérer avec `dealloc(ptr, len)`.
 //!
-//! Enveloppe de réponse : `{"ok":true,"data":{...}}` ou `{"ok":false,"error":"...","code":"..."}`.
+//! Enveloppe de réponse : `{"ok":true,"data":{...}}` ou `{"ok":false,"error":"...","code":"..."}`, avec en plus
+//! `"store_ops":[...]` quand l'état durable a changé (voir `store.rs`) : l'hôte les applique avant d'utiliser le résultat.
 //! Tout est en JSON ; aucun état n'est partagé avec l'hôte en dehors des appels.
 
 mod flow;
+mod store;
 
 use std::cell::RefCell;
 
@@ -75,10 +77,16 @@ pub fn dispatch(op: &str, req: &str) -> String {
         "decrypt" => flow::decrypt(req),
         other => Err(OpErr::new("unknown_op", format!("opération inconnue: {other}"))),
     };
-    match result {
-        Ok(data) => json!({ "ok": true, "data": data }).to_string(),
-        Err(e) => json!({ "ok": false, "error": e.message, "code": e.code }).to_string(),
+    let mut envelope = match result {
+        Ok(data) => json!({ "ok": true, "data": data }),
+        Err(e) => json!({ "ok": false, "error": e.message, "code": e.code }),
+    };
+    // Écritures durables à appliquer par l'hôte AVANT d'utiliser le résultat (succès ou échec : l'état a pu changer)
+    let ops = store::drain_journal();
+    if !ops.is_empty() {
+        envelope["store_ops"] = Value::Array(ops.into_iter().map(store::op_json).collect());
     }
+    envelope.to_string()
 }
 
 // ---------------------------------------------------------------- ABI C
